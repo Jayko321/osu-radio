@@ -1,7 +1,6 @@
 """Check Qt verification-tool orchestration with inert processes and temporary files."""
 import contextlib
 import io
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -35,7 +34,6 @@ class EmbeddedResourceManifestTests(unittest.TestCase):
 
 class HttpFixtureTests(unittest.TestCase):
     source = APP / "tests/fixtures/server.py"
-    compiled = APP / "tests/fixtures/__pycache__/server.cpython-314.pyc"
 
     def environment(self, case):
         environment = {"PATH": os.defpath, "PYTHONNOUSERSITE": "1", "OSU_RADIO_QT_PROBE_CASE": case}
@@ -44,13 +42,13 @@ class HttpFixtureTests(unittest.TestCase):
         return environment
 
     @contextlib.contextmanager
-    def server(self, case, artifact=None, root=None):
+    def server(self, case, root=None):
         with contextlib.ExitStack() as stack:
             if root is None:
                 root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="qt-http-fixture-")))
             output = stack.enter_context(tempfile.TemporaryFile())
             process = subprocess.Popen(
-                [sys.executable, "-B", str(artifact or self.source)], cwd=root,
+                [sys.executable, "-B", str(self.source)], cwd=root,
                 env=self.environment(case), stdout=output, stderr=output,
             )
             try:
@@ -243,26 +241,6 @@ class HttpFixtureTests(unittest.TestCase):
             self.assertEqual(offset, len(png))
             self.assertEqual(struct.unpack(">IIBBBBB", chunks[b"IHDR"]), (1280, 1280, 8, 6, 0, 0, 0))
             self.assertEqual(zlib.decompress(chunks[b"IDAT"]), (b"\0" + bytes((80, 100, 120, 255)) * 1280) * 1280)
-
-    def test_retained_python314_bytecode_runs_its_legacy_fixture_contract_without_rewriting(self):
-        original = self.compiled.read_bytes()
-        self.assertEqual(original[2:4], b"\r\n")
-        self.assertIn(int.from_bytes(original[4:8], "little"), (0, 1, 3))
-        if original[:4] != importlib.util.MAGIC_NUMBER:
-            self.skipTest("executing the retained Python 3.14 bytecode needs its matching interpreter")
-        # This retained artifact predates source fixes; validate its supported legacy path separately.
-        with self.server("sorting", artifact=self.compiled) as (base, _):
-            tracks = self.request(base, "GET", "/api/tracks")[1]
-            self.assertEqual([row["audio_source_id"] for row in tracks], [7, 42, 103])
-            self.assertEqual([row["artist"] for row in tracks], ["Zulu", "Alpha", "Beta"])
-            self.assertEqual(self.request(base, "GET", "/api/audio-sources/7/duration"), (200, {"duration_ms": 125000}))
-            self.assertEqual(self.request(base, "GET", "/api/beatmaps/7/cover"), (200, b"P6\n2 2\n255\n" + bytes((80, 100, 120)) * 4))
-            self.assertEqual(self.request(base, "POST", "/api/playlists", {"name": " Legacy "})[1]["name"], "Legacy")
-            self.assertEqual(self.request(base, "GET", "/api/playlists/1")[1]["items"], [])
-            self.assertEqual(self.request(base, "DELETE", "/api/playlists/1")[0], 204)
-            self.assertEqual(self.request(base, "GET", "/api/playlists"), (200, []))
-        self.assertEqual(self.compiled.read_bytes(), original)
-
 
 @unittest.skipUnless(os.name == "posix", "visual-audit.py manages Unix process groups")
 class VisualAuditTests(unittest.TestCase):

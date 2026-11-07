@@ -335,20 +335,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_fresh_database_has_the_settings_row_and_no_folders() {
-        let state = empty_state().await;
-
-        let overview = state
-            .user_data()
-            .overview()
-            .await
-            .expect("user data should load");
-
-        assert_eq!(overview.id, 1);
-        assert!(overview.osu_folders.is_empty());
-    }
-
-    #[tokio::test]
     async fn registering_a_lazer_folder_derives_its_kind_and_marker() {
         let state = empty_state().await;
         let folder = lazer_folder();

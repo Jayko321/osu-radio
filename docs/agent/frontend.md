@@ -29,8 +29,7 @@ The [HTTP boundary contracts](../../crates/osu-radio-client/src/api/contract_tes
 assert every public operation's method, path/query and request payload, preserve
 HTTP/decode/stream/transport/file error distinctions, and check cover/NDJSON/audio
 size boundaries with local socket fixtures. They use private files and synthetic
-responses; physical output and native Windows remain separate. Executed results
-and unforced failure limits are in the [coverage worklist](test-coverage.md#client-http-boundaries-and-lifecycle-2026-10-15).
+responses; physical output and native Windows remain separate.
 
 `Loading<T>` represents `Idle`, `Pending`, `Ready(T)`, and `Failed(String)` and offers `is_pending`, `value`, `error`, and `from_result`. `describe` walks an error's source chain into a single display message, suppressing cause text already present. These helpers are available to frontends; the current GUI uses a status signal rather than `Loading<T>` for connection status. Unit tests are colocated in [client `lib.rs`](../../crates/osu-radio-client/src/lib.rs).
 
@@ -64,14 +63,16 @@ field query and clear through offscreen Qt, a real server and a disposable SQLit
 library; it checks retained artist sorting, selected audio, all displayed related
 difficulties and absence of playback. Native input and Windows remain separate.
 
-The [per-file coverage worklist](test-coverage.md#client-dtos-and-presentation-state-2026-10-15)
-records executed DTO volume/null/default/token checks and library/queue request
-cancellation, stale-result and selection assertions. The full client suites run
-with `mock` off/on; the separate embedded-server test uses a private SQLite and
-checks folder persistence through restart. These checks do not establish physical
-audio or native Windows behavior.
+The [DTO tests](../../crates/osu-radio-client/src/models.rs) and
+[controller tests](../../crates/osu-radio-client/src/controller.rs) cover volume,
+null/default/token handling, request cancellation, stale results and selection.
+The separate [embedded-server test](../../crates/osu-radio-client/tests/embedded_server.rs)
+uses private SQLite and checks folder persistence through restart. These checks do
+not establish physical audio or native Windows behavior.
 
-The [player/settings/playlist owner checks](test-coverage.md#client-player-settings-and-playlist-owners-2026-10-15)
+The [controller](../../crates/osu-radio-client/src/controller/view_model_tests.rs),
+[folder](../../crates/osu-radio-client/src/view_models/folders_tests.rs) and
+[playlist](../../crates/osu-radio-client/src/view_models/playlists/tests.rs) tests
 exercise token/item-bound seek effects, local presentation while disconnected,
 folder alias preview cancellation and chooser epochs, and retained offline
 playlist drafts/list/mutation state. These reusable VM tests use synthetic state

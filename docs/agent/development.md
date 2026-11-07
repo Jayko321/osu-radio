@@ -204,10 +204,7 @@ It also runs `python3 -B -m unittest discover -s apps/osu-radio-qt/tests -p 'tes
 for asset-manifest consistency, visual/QML-lint tool orchestration and private
 Python HTTP fixture contracts. The HTTP cases bind ephemeral loopback ports,
 clear child application configuration and reap every child; other tool cases use
-mock processes/executable stubs. None requires Qt. The retained Python 3.14
-bytecode artifact is exercised separately when its magic matches the interpreter;
-other Python versions skip that execution case. It is not treated as identical
-to the current source fixture and is never rewritten by the check.
+mock processes/executable stubs. None requires Qt.
 Agent guides under `docs/agent/`, `docs/specs/*.md` and implementation plans and
 task cards under `docs/impl/` are versioned; other `docs/` files stay local and ignored.
 There is no automated repository-metadata or link check; verify changed links by hand.
@@ -293,11 +290,6 @@ replacement and shared audio references. Binary fixtures do not establish real
 stable-library or Windows compatibility.
 
 ## Verification matrix
-
-The [per-file coverage worklist](test-coverage.md) records the completed repository-wide
-file audit, focused assertions, scoped line-coverage snapshots and verification limits.
-Its measurement notes describe raw artifacts and feature/platform limits; observed
-line execution alone does not establish complete behavioral coverage.
 
 Choose the smallest row that covers the changed behavior. These are recommended
 commands; record exit status, failures, and skipped coverage in the task report.

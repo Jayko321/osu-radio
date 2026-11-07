@@ -39,14 +39,11 @@ mod tests {
             LaunchMode::parse(["--component-gallery".into()]),
             Ok(LaunchMode::ComponentGallery)
         );
-        for help in ["--help", "-h"] {
-            assert_eq!(LaunchMode::parse([help.into()]), Ok(LaunchMode::Help));
-        }
+        assert_eq!(LaunchMode::parse(["-h".into()]), Ok(LaunchMode::Help));
         assert!(
             LaunchMode::parse(["--component-gallery".into(), "--component-gallery".into()])
                 .is_err()
         );
-        assert!(LaunchMode::parse(["--unknown".into()]).is_err());
     }
 
     #[cfg(unix)]

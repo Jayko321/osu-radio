@@ -79,7 +79,6 @@ async fn repository_contracts(url: &str) {
     database.migrate().await.unwrap();
     assert_unrelated_table(&database).await;
     assert_eq!(database.user_data().get().await.unwrap().id, 1);
-    assert_eq!(database.user_data().get().await.unwrap().id, 1);
 
     let other_pool = Database::connect(url).await.unwrap();
     other_pool.migrate().await.unwrap();

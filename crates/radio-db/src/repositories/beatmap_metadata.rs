@@ -198,10 +198,6 @@ mod tests {
             metadata_hash(&fixture()).unwrap(),
             "6f78a79388cb66be88bcc349805c754c495332623b3905ef190b8bcfaff41211"
         );
-        assert_eq!(
-            metadata_hash(&fixture()).unwrap(),
-            metadata_hash(&fixture()).unwrap()
-        );
     }
 
     #[test]

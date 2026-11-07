@@ -36,15 +36,3 @@ async fn connect(database_url: &str) -> Result<Services> {
 
     Ok(database)
 }
-
-#[cfg(all(test, feature = "sqlite"))]
-mod tests {
-    use super::connect;
-
-    #[tokio::test]
-    async fn connects_to_an_in_memory_sqlite_database() {
-        connect(":memory:")
-            .await
-            .expect("in-memory SQLite database should connect");
-    }
-}

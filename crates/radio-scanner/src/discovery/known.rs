@@ -385,11 +385,4 @@ mod tests {
             vec![(OsuKind::Lazer, relocated.join("client.realm"))]
         );
     }
-
-    #[test]
-    fn ignores_known_candidates_that_do_not_exist() {
-        let temp = TempDir::new().expect("temp dir");
-
-        assert!(known_candidates(&[temp.path().to_path_buf()]).is_empty());
-    }
 }

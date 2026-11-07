@@ -597,8 +597,7 @@ Additional client lifecycle assertions distinguish missing/nonexecutable child
 binaries, early exit and invalid UTF-8 output, and observe cleanup after explicit
 shutdown, startup cancellation and Drop. Binary resolution precedence is checked
 in child-only environment probes with private executable paths; no shared binary
-or parent environment is changed. The [coverage worklist](test-coverage.md#client-http-boundaries-and-lifecycle-2026-10-15)
-records executed Linux results and unforced failure paths.
+or parent environment is changed.
 
 The ignored integration test
 [`the_embedded_server_answers_on_the_port_it_reports`](../../crates/osu-radio-client/tests/embedded_server.rs)
@@ -614,9 +613,6 @@ unsupported verbs and resolve every served OpenAPI schema reference. Projection
 checks compare complete track/set DTO JSON; rejected settings patches retain old
 values. [AppState tests](../../apps/osu-radio-server/src/state.rs) reopen a private
 SQLite database to verify paused queue recovery and monotone shared notifications.
-The [coverage worklist](test-coverage.md#server-routes-projections-and-recovery-2026-10-15)
-records actual runs and the separate benchmark, PostgreSQL compile-only, platform
-and physical-output limits.
 
 All behavior above is source-confirmed. Recommended checks and actual validation
 results must be reported separately; a source review or compile check is not a
