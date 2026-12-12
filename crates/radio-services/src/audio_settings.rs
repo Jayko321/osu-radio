@@ -1,7 +1,6 @@
-use crate::{LibraryTrack, Playlist};
 use anyhow::Result;
+use radio_db::Database;
 pub use radio_db::model::AudioSettings;
-use radio_db::{Database, Transaction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioSettingsError {
@@ -63,40 +62,5 @@ impl AudioSettingsService<'_> {
             transaction.audio_volume().delete(&source.s_type).await?;
         }
         transaction.commit().await
-    }
-    pub(crate) async fn for_sources_in(
-        transaction: &Transaction,
-        sources: &[radio_db::model::SourceType],
-    ) -> Result<std::collections::HashMap<(String, String), u8>> {
-        transaction.audio_volume().for_sources(sources).await
-    }
-
-    pub(crate) async fn fill_tracks(
-        transaction: &Transaction,
-        tracks: &mut [LibraryTrack],
-    ) -> Result<()> {
-        let ids = tracks.iter().map(|t| t.audio_source_id).collect::<Vec<_>>();
-        let volumes = transaction.audio_volume().for_audio_sources(&ids).await?;
-        for track in tracks {
-            track.volume_percent = volumes.get(&track.audio_source_id).copied();
-        }
-        Ok(())
-    }
-    pub(crate) async fn fill_playlist(
-        transaction: &Transaction,
-        playlist: &mut Playlist,
-    ) -> Result<()> {
-        let ids = playlist
-            .items
-            .iter()
-            .filter_map(|i| i.audio_source_id)
-            .collect::<Vec<_>>();
-        let volumes = transaction.audio_volume().for_audio_sources(&ids).await?;
-        for item in &mut playlist.items {
-            item.volume_percent = item
-                .audio_source_id
-                .and_then(|id| volumes.get(&id).copied());
-        }
-        Ok(())
     }
 }

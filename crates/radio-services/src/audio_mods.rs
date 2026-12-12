@@ -1,7 +1,6 @@
-use crate::{LibraryTrack, Playlist};
 use anyhow::Result;
+use radio_db::Database;
 pub use radio_db::model::{AudioModsMode, AudioModsProfile, AudioModsSettings};
-use radio_db::{Database, Transaction};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AudioModsPatch {
@@ -83,40 +82,5 @@ impl AudioModsService<'_> {
             transaction.audio_mods().delete(&source.s_type).await?;
         }
         transaction.commit().await
-    }
-    pub(crate) async fn for_sources_in(
-        transaction: &Transaction,
-        sources: &[radio_db::model::SourceType],
-    ) -> Result<std::collections::HashMap<(String, String), AudioModsProfile>> {
-        transaction.audio_mods().for_sources(sources).await
-    }
-
-    pub(crate) async fn fill_tracks(
-        transaction: &Transaction,
-        tracks: &mut [LibraryTrack],
-    ) -> Result<()> {
-        let ids = tracks.iter().map(|t| t.audio_source_id).collect::<Vec<_>>();
-        let profiles = transaction.audio_mods().for_audio_sources(&ids).await?;
-        for track in tracks {
-            track.mods = profiles.get(&track.audio_source_id).copied();
-        }
-        Ok(())
-    }
-    pub(crate) async fn fill_playlist(
-        transaction: &Transaction,
-        playlist: &mut Playlist,
-    ) -> Result<()> {
-        let ids = playlist
-            .items
-            .iter()
-            .filter_map(|i| i.audio_source_id)
-            .collect::<Vec<_>>();
-        let profiles = transaction.audio_mods().for_audio_sources(&ids).await?;
-        for item in &mut playlist.items {
-            item.mods = item
-                .audio_source_id
-                .and_then(|id| profiles.get(&id).copied());
-        }
-        Ok(())
     }
 }

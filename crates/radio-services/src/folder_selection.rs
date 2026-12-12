@@ -2,7 +2,7 @@
 use crate::{OsuInstallationService, RegisterFolderError, RegisteredInstallation, UserDataService};
 use radio_core::{
     OsuKind, OsuMarker,
-    import_types::{ImportedBeatmapSet, ImportedSnapshot},
+    import_types::{ImportedBeatmapSet, ImportedCollection, ImportedSnapshot},
 };
 pub use radio_scanner::discovery::{DiscoveryDepth, DiscoveryOptions};
 use std::{
@@ -32,7 +32,7 @@ impl FolderDiscovery {
     }
 }
 
-fn resolved_path(path: &Path) -> PathBuf {
+pub(crate) fn resolved_path(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
@@ -93,14 +93,7 @@ impl OsuInstallationService<'_> {
         marker: &OsuMarker,
         imported: &[ImportedBeatmapSet],
     ) -> anyhow::Result<RegisteredInstallation> {
-        self.register_imported_snapshot(
-            marker,
-            &ImportedSnapshot {
-                beatmap_sets: imported.to_vec(),
-                collections: Vec::new(),
-            },
-        )
-        .await
+        self.register_snapshot_parts(marker, imported, &[]).await
     }
 
     pub async fn register_imported_snapshot(
@@ -108,18 +101,27 @@ impl OsuInstallationService<'_> {
         marker: &OsuMarker,
         imported: &ImportedSnapshot,
     ) -> anyhow::Result<RegisteredInstallation> {
-        let durations = crate::osu_installation::prepare_durations(&imported.beatmap_sets).await?;
+        self.register_snapshot_parts(marker, &imported.beatmap_sets, &imported.collections)
+            .await
+    }
+
+    async fn register_snapshot_parts(
+        &self,
+        marker: &OsuMarker,
+        beatmap_sets: &[ImportedBeatmapSet],
+        collections: &[ImportedCollection],
+    ) -> anyhow::Result<RegisteredInstallation> {
+        let durations = crate::osu_installation::prepare_durations(beatmap_sets).await?;
         let transaction = self.database.begin().await?;
         UserDataService::lock(transaction.user_data()).await?;
         // Repeat identity matching under the writer lock for concurrent imports and legacy aliases.
+        let target = resolved_path(&marker.marker_path);
         let existing = transaction
             .osu_installations()
             .all()
             .await?
             .into_iter()
-            .find(|folder| {
-                resolved_path(&folder.marker_path) == resolved_path(&marker.marker_path)
-            });
+            .find(|folder| resolved_path(&folder.marker_path) == target);
         let registered = if let Some(folder) = existing {
             RegisteredInstallation::AlreadyRegistered(folder)
         } else {
@@ -128,24 +130,24 @@ impl OsuInstallationService<'_> {
                 .register(marker, None)
                 .await?
         };
-        if registered.was_created() {
-            Self::replace_imported_snapshot_in(
+        let result = if registered.was_created() {
+            let id = registered.installation().id;
+            Self::replace_snapshot_parts_in(
                 &transaction,
-                registered.installation().id,
-                imported,
+                id,
+                beatmap_sets,
+                collections,
                 &durations,
             )
             .await?;
-        }
-        let folder = transaction
-            .osu_installations()
-            .get(registered.installation().id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("Imported installation disappeared"))?;
-        let result = if registered.was_created() {
+            let folder = transaction
+                .osu_installations()
+                .get(id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Imported installation disappeared"))?;
             RegisteredInstallation::Created(folder)
         } else {
-            RegisteredInstallation::AlreadyRegistered(folder)
+            registered
         };
         transaction.commit().await?;
         Ok(result)

@@ -4,7 +4,10 @@ use anyhow::{Context, Result};
 use radio_core::import_types::ImportedBeatmapSet;
 use radio_db::{
     Database, Transaction,
-    repositories::{BeatmapSetRepository, beatmap_set::DateField},
+    repositories::{
+        BeatmapSetRepository,
+        beatmap_set::{DateField, NumericField},
+    },
 };
 #[cfg(test)]
 use std::collections::HashMap;
@@ -56,7 +59,6 @@ impl BeatmapSetService<'_> {
         Self::matching_audio_ids_at(transaction, query, chrono::Utc::now().timestamp_millis()).await
     }
 
-    #[allow(clippy::too_many_lines)]
     pub(crate) async fn matching_audio_ids_at(
         transaction: &Transaction,
         query: &str,
@@ -84,32 +86,11 @@ impl BeatmapSetService<'_> {
                         .await?,
                 );
             }
-            let current = match &mut ids {
-                Some(ids) => ids,
-                None if condition.negative => ids.insert(
-                    transaction
-                        .beatmap_sets()
-                        .audio_source_ids()
-                        .await?
-                        .into_iter()
-                        .collect(),
-                ),
-                None => ids.insert(matching.clone()),
-            };
-            if condition.negative {
-                current.retain(|id| !matching.contains(id));
-            } else {
-                current.retain(|id| matching.contains(id));
-            }
-            if current.is_empty() {
+            if !apply_match(transaction, &mut ids, matching, condition.negative).await? {
                 return Ok(Vec::new());
             }
         }
-        for field in [
-            radio_db::repositories::beatmap_set::NumericField::Bpm,
-            radio_db::repositories::beatmap_set::NumericField::Stars,
-            radio_db::repositories::beatmap_set::NumericField::Length,
-        ] {
+        for field in [NumericField::Bpm, NumericField::Stars, NumericField::Length] {
             let criteria: Vec<_> = search
                 .numeric
                 .iter()
@@ -119,41 +100,26 @@ impl BeatmapSetService<'_> {
             if criteria.is_empty() {
                 continue;
             }
-            let matching: HashSet<_> = transaction
+            let matching = transaction
                 .beatmap_sets()
                 .matching_numeric(field, &criteria)
                 .await?
                 .into_iter()
                 .collect();
-            if let Some(ids) = &mut ids {
-                ids.retain(|id| matching.contains(id));
-            } else {
-                ids = Some(matching);
-            }
-            if ids.as_ref().is_some_and(HashSet::is_empty) {
+            if !apply_match(transaction, &mut ids, matching, false).await? {
                 return Ok(Vec::new());
             }
         }
         for (statuses, negative) in &search.statuses {
-            let matching: HashSet<_> = transaction
+            let matching = transaction
                 .beatmap_sets()
                 .matching_status(statuses)
                 .await?
                 .into_iter()
                 .collect();
-            let current = match &mut ids {
-                Some(ids) => ids,
-                None if *negative => ids.insert(
-                    transaction
-                        .beatmap_sets()
-                        .audio_source_ids()
-                        .await?
-                        .into_iter()
-                        .collect(),
-                ),
-                None => ids.insert(matching.clone()),
-            };
-            current.retain(|id| matching.contains(id) != *negative);
+            if !apply_match(transaction, &mut ids, matching, *negative).await? {
+                return Ok(Vec::new());
+            }
         }
         for field in [DateField::Ranked, DateField::Submitted] {
             let criteria: Vec<_> = search
@@ -162,31 +128,28 @@ impl BeatmapSetService<'_> {
                 .copied()
                 .filter(|c| c.field == field)
                 .collect();
-            if !criteria.is_empty() {
-                let matching: HashSet<_> = transaction
-                    .beatmap_sets()
-                    .matching_dates(field, &criteria)
-                    .await?
-                    .into_iter()
-                    .collect();
-                if let Some(ids) = &mut ids {
-                    ids.retain(|id| matching.contains(id));
-                } else {
-                    ids = Some(matching);
-                }
+            if criteria.is_empty() {
+                continue;
+            }
+            let matching = transaction
+                .beatmap_sets()
+                .matching_dates(field, &criteria)
+                .await?
+                .into_iter()
+                .collect();
+            if !apply_match(transaction, &mut ids, matching, false).await? {
+                return Ok(Vec::new());
             }
         }
         if !search.played.is_empty() || !search.ages.is_empty() {
-            let matching: HashSet<_> = transaction
+            let matching = transaction
                 .beatmap_sets()
                 .matching_played(&search.played, &search.ages, now)
                 .await?
                 .into_iter()
                 .collect();
-            if let Some(ids) = &mut ids {
-                ids.retain(|id| matching.contains(id));
-            } else {
-                ids = Some(matching);
+            if !apply_match(transaction, &mut ids, matching, false).await? {
+                return Ok(Vec::new());
             }
         }
         let mut ids: Vec<_> = match ids {
@@ -219,9 +182,7 @@ impl BeatmapSetService<'_> {
                 track.audio_source_id,
             )
         });
-        crate::ListeningHistoryService::fill_tracks(&transaction, &mut tracks).await?;
-        crate::AudioSettingsService::fill_tracks(&transaction, &mut tracks).await?;
-        crate::AudioModsService::fill_tracks(&transaction, &mut tracks).await?;
+        crate::fill_tracks_meta(&transaction, &mut tracks).await?;
         transaction.commit().await?;
         Ok(tracks)
     }
@@ -239,6 +200,32 @@ impl BeatmapSetService<'_> {
     ) -> Result<()> {
         repository.delete_for_installation(id).await
     }
+}
+
+async fn apply_match(
+    transaction: &Transaction,
+    ids: &mut Option<HashSet<i32>>,
+    matching: HashSet<i32>,
+    negative: bool,
+) -> Result<bool> {
+    let current = match ids {
+        Some(ids) => {
+            ids.retain(|id| matching.contains(id) != negative);
+            ids
+        }
+        None if negative => {
+            let mut all: HashSet<_> = transaction
+                .beatmap_sets()
+                .audio_source_ids()
+                .await?
+                .into_iter()
+                .collect();
+            all.retain(|id| !matching.contains(id));
+            ids.insert(all)
+        }
+        None => ids.insert(matching),
+    };
+    Ok(!current.is_empty())
 }
 
 /// Match shared metadata once, then union word matches across every reference of global audio.
