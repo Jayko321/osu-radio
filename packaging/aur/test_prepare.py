@@ -11,7 +11,7 @@ class PrepareTests(unittest.TestCase):
         self.assertIn('epoch=1', output)
         self.assertIn('pkgver=0.r123', output)
         self.assertIn('#branch=dev', output)
-        self.assertNotIn('pkgver()', output)
+        self.assertIn("printf '0.r123.%s.g%s'", output)
 
     def test_binary_pins_exact_release_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -59,6 +59,8 @@ class VersionTests(unittest.TestCase):
         self.assertFalse(newer(info('0.1.0alpha.3'), info('0.1.0alpha.3')))
         self.assertTrue(newer(info('0.r100', 1), info('0.1.0alpha.r55.g3cf6e1c')))
         self.assertTrue(newer(info('0.r101', 1), info('0.r100', 1)))
+        self.assertTrue(newer(info('0.r100.85.gabcdef0', 1), info('0.r100', 1)))
+        self.assertTrue(newer(info('0.r101', 1), info('0.r100.85.gabcdef0', 1)))
 
     def test_unknown_or_conflicting_srcinfo_fails(self):
         from versions import package_version

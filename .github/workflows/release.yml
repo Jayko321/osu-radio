@@ -1,0 +1,95 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+      source_sha: ${{ steps.version.outputs.source_sha }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+      - name: Determine release version
+        id: version
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin
+          python3 -B packaging/release/prepare_version.py --apply --github-output "$GITHUB_OUTPUT"
+      - name: Commit bumped release version
+        if: steps.version.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name 'osu-radio release'
+          git config user.email 'actions@users.noreply.github.com'
+          git add apps/osu-radio-qt/Cargo.toml apps/osu-radio-server/Cargo.toml Cargo.lock
+          git commit -m "chore(release): prepare ${{ steps.version.outputs.version }}"
+          git push origin HEAD:main
+      - name: Record source commit
+        run: echo "source_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    uses: ./.github/workflows/release-staging.yml
+    with:
+      source_sha: ${{ needs.prepare.outputs.source_sha }}
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: arch-handoff
+          path: artifacts/arch
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-handoff
+          path: artifacts/windows
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          arch_asset="artifacts/arch/osu-radio-${VERSION}-arch-x86_64.tar.gz"
+          win_asset="artifacts/windows/output/osu-radio-${VERSION}-setup.exe"
+          test -f "$arch_asset"
+          test -f "$win_asset"
+          args=(
+            release create "$TAG"
+            --target "$SOURCE_SHA"
+            --title "$TAG"
+            --generate-notes
+          )
+          if [[ "$PRERELEASE" == "true" ]]; then
+            args+=(--prerelease)
+          fi
+          gh "${args[@]}" "$arch_asset" "$win_asset"
+
+  aur-bin:
+    needs: [prepare, publish]
+    uses: ./.github/workflows/aur.yml
+    with:
+      release_tag: ${{ needs.prepare.outputs.tag }}
+    secrets: inherit

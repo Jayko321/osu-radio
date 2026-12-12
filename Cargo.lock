@@ -3017,7 +3017,7 @@ dependencies = [
 
 [[package]]
 name = "osu-radio-qt"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "cxx",
  "cxx-qt",
@@ -3034,7 +3034,7 @@ dependencies = [
 
 [[package]]
 name = "osu-radio-server"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "anyhow",
  "axum",

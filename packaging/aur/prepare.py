@@ -8,7 +8,13 @@ def prepare(recipe, variant, revision, version=None, archive=None):
     if not re.fullmatch(r'[0-9]+', revision):
         raise ValueError('invalid publication revision')
     if variant == 'git':
-        recipe = re.sub(r'pkgver\(\) \{.*?\n\}', '', recipe, flags=re.S)
+        pkgver_fn = (
+            'pkgver() {\n'
+            '  cd "$srcdir/osu-radio"\n'
+            f"  printf '0.r{revision}.%s.g%s' \"$(git rev-list --count HEAD)\" \"$(git rev-parse --short HEAD)\"\n"
+            '}'
+        )
+        recipe = re.sub(r'pkgver\(\) \{.*?\n\}', lambda _: pkgver_fn, recipe, count=1, flags=re.S)
         recipe = recipe.replace('#branch=main', '#branch=dev')
         pkgver = '0.r' + revision
         recipe = 'epoch=1\n' + recipe

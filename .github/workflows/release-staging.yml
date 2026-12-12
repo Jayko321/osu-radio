@@ -1,6 +1,12 @@
 name: Release builds
 
 on:
+  workflow_call:
+    inputs:
+      source_sha:
+        description: Full clean source commit containing the packaging inputs and scripts
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       source_sha:
