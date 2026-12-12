@@ -107,7 +107,7 @@ impl PlayerViewModel {
         })
     }
 
-    fn system_worker_current(&self) -> bool {
+    pub(crate) fn system_worker_current(&self) -> bool {
         self.assignment.as_ref().is_some_and(|assignment| {
             assignment.playback_token == self.playback.playback_token
                 && assignment.current_entry_id == self.playback.current_entry_id
@@ -350,8 +350,6 @@ impl PlayerViewModel {
                 .map_or(position, |duration| position.min(duration)),
         }));
     }
-}
-impl PlayerViewModel {
     pub(crate) fn merge_current_last_played(&mut self, library: &mut super::LibraryViewModel) {
         if let Some(track) = &mut self.current_track {
             library.merge_last_played(std::slice::from_mut(track));
@@ -521,9 +519,6 @@ impl PlayerViewModel {
         self.playback = playback.clone();
         Some(playback)
     }
-}
-
-impl PlayerViewModel {
     pub(crate) fn toggle_shuffle(&mut self, input: &PlayerInput<'_>, work: &mut Workflow<'_>) {
         let Some(assignment) = &self.assignment else {
             return;
@@ -552,12 +547,7 @@ impl PlayerViewModel {
             );
             return;
         }
-        self.commands.push_back(PendingPlayback {
-            command,
-            playlist: None,
-            queue: None,
-            expected_token: None,
-        });
+        self.commands.push_back(PendingPlayback::command(command));
     }
 
     pub(crate) fn queue_playlist(
@@ -574,14 +564,7 @@ impl PlayerViewModel {
             );
             return;
         }
-        self.commands.push_back(PendingPlayback {
-            command: PlaybackCommand::Play {
-                audio_source_id: None,
-            },
-            playlist: Some(playlist),
-            queue: None,
-            expected_token: None,
-        });
+        self.commands.push_back(PendingPlayback::playlist(playlist));
     }
     pub(crate) fn start_playback_command(
         &mut self,
@@ -905,12 +888,8 @@ impl PlayerViewModel {
             if matches!(command, PlaybackCommand::Started { .. }) {
                 self.pending_start = Some(token);
             }
-            self.commands.push_back(PendingPlayback {
-                command,
-                playlist: None,
-                queue: None,
-                expected_token: Some(token),
-            });
+            self.commands
+                .push_back(PendingPlayback::token_bound(command, token));
         }
     }
     pub(crate) fn seek_selected(
@@ -949,36 +928,32 @@ impl PlayerViewModel {
             ),
         }));
     }
-}
-
-pub(crate) struct PlayerInput<'a> {
-    pub(crate) library: &'a super::LibraryViewModel,
-    pub(crate) playlists: &'a super::PlaylistsViewModel,
-    pub(crate) settings: &'a super::SettingsViewModel,
-    pub(crate) media: &'a crate::controller::media::MediaScheduler,
-    pub(crate) assignment_sender:
-        &'a tokio::sync::mpsc::UnboundedSender<Result<PlaybackAssignment, String>>,
-}
-impl PlayerViewModel {
-    fn emit_presentation(&self, input: &PlayerInput<'_>, work: &mut Workflow<'_>) {
-        let detail = input.playlists.view.showing_detail();
+    pub(crate) fn build_presentation(
+        &self,
+        playlists: &super::PlaylistsViewModel,
+        settings: &super::SettingsViewModel,
+        connected: bool,
+    ) -> PlayerPresentation {
+        let detail = playlists.view.showing_detail();
         let mut presentation = self.presentation(
-            detail
-                .then_some(input.playlists.view.selected_item_id)
-                .flatten(),
-            !detail || input.playlists.view.selected_item().is_some(),
-            work.api.is_some(),
-            input.settings.playback_ready(),
-            input.settings.selected_mods(self.selected_track.as_ref()),
+            detail.then_some(playlists.view.selected_item_id).flatten(),
+            !detail || playlists.view.selected_item().is_some(),
+            connected,
+            settings.playback_ready(),
+            settings.selected_mods(self.selected_track.as_ref()),
         );
         if let Some(error) = &self.transport_error {
             presentation.message.clone_from(error);
         }
-        work.emit(AppUpdate::Player(presentation));
+        presentation
     }
-}
-
-impl PlayerViewModel {
+    fn emit_presentation(&self, input: &PlayerInput<'_>, work: &mut Workflow<'_>) {
+        work.emit(AppUpdate::Player(self.build_presentation(
+            input.playlists,
+            input.settings,
+            work.api.is_some(),
+        )));
+    }
     pub(crate) fn apply_preferences(&mut self, preferences: crate::TrackNamePreferences) {
         for track in self
             .current_track
@@ -992,18 +967,13 @@ impl PlayerViewModel {
         self.selected_track = track;
     }
     pub(crate) fn device_failed(&mut self, token: u64) {
-        self.commands.push_back(PendingPlayback {
-            command: PlaybackCommand::PauseIfCurrent {
+        self.commands.push_back(PendingPlayback::token_bound(
+            PlaybackCommand::PauseIfCurrent {
                 playback_token: token,
             },
-            playlist: None,
-            queue: None,
-            expected_token: Some(token),
-        });
+            token,
+        ));
     }
-}
-
-impl PlayerViewModel {
     pub(crate) fn toggle_playback(&mut self, input: &PlayerInput<'_>, work: &mut Workflow<'_>) {
         if work.api.is_none() || !input.settings.playback_ready() {
             return;
@@ -1028,9 +998,6 @@ impl PlayerViewModel {
             None => {}
         }
     }
-}
-
-impl PlayerViewModel {
     pub(crate) fn set_duration(&mut self, audio_id: i32, duration: Option<Duration>) {
         for track in self
             .current_track
@@ -1049,4 +1016,13 @@ impl PlayerViewModel {
             track.volume_percent = percent;
         }
     }
+}
+
+pub(crate) struct PlayerInput<'a> {
+    pub(crate) library: &'a super::LibraryViewModel,
+    pub(crate) playlists: &'a super::PlaylistsViewModel,
+    pub(crate) settings: &'a super::SettingsViewModel,
+    pub(crate) media: &'a crate::controller::media::MediaScheduler,
+    pub(crate) assignment_sender:
+        &'a tokio::sync::mpsc::UnboundedSender<Result<PlaybackAssignment, String>>,
 }

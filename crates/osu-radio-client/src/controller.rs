@@ -371,34 +371,28 @@ impl Controller {
     }
 
     async fn run(mut self, mut commands: mpsc::UnboundedReceiver<AppCommand>) {
+        async fn sleep_until(deadline: Option<tokio::time::Instant>) {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        }
+        async fn await_save(
+            task: &mut Option<tokio::task::JoinHandle<Result<(), String>>>,
+        ) -> Result<(), String> {
+            match task {
+                Some(task) => task.await.unwrap_or_else(|error| Err(error.to_string())),
+                None => std::future::pending().await,
+            }
+        }
         loop {
             let volume_deadline = self.volume_deadline();
             let mods_deadline = self.settings.mods_deadline();
             tokio::select! {
-                () = async {
-                    match mods_deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending().await,
-                    }
-                } => self.start_mods_save(),
-                result = async {
-                    match &mut self.settings.mods.save_task {
-                        Some(task) => task.await.unwrap_or_else(|error| Err(error.to_string())),
-                        None => std::future::pending().await,
-                    }
-                } => self.mods_saved(result),
-                () = async {
-                    match volume_deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending().await,
-                    }
-                } => self.start_volume_save(),
-                result = async {
-                    match &mut self.settings.volume.save_task {
-                        Some(task) => task.await.unwrap_or_else(|error| Err(error.to_string())),
-                        None => std::future::pending().await,
-                    }
-                } => self.volume_saved(result),
+                () = sleep_until(mods_deadline) => self.start_mods_save(),
+                result = await_save(&mut self.settings.mods.saves.save_task) => self.mods_saved(result),
+                () = sleep_until(volume_deadline) => self.start_volume_save(),
+                result = await_save(&mut self.settings.volume.saves.save_task) => self.volume_saved(result),
                 command = commands.recv() => match command {
                     Some(AppCommand::Shutdown) | None => break,
                     Some(AppCommand::DisconnectSystemMedia { completed }) => {
@@ -460,13 +454,7 @@ impl Controller {
         }
     }
     fn task(&mut self, future: impl Future<Output = Completed> + Send + 'static) -> AbortHandle {
-        let mut cancel = self.cancel.subscribe();
-        self.tasks.spawn(async move {
-            tokio::select! {
-                result = future => result,
-                _ = cancel.wait_for(|value| *value) => Completed::Cancelled,
-            }
-        })
+        workflow::spawn_cancellable(&mut self.tasks, &self.cancel, future)
     }
     #[allow(clippy::too_many_lines)] // Keep command-to-workflow routing in one place.
     pub(crate) fn command(&mut self, command: AppCommand) {

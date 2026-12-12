@@ -115,6 +115,51 @@ impl PlaylistsState {
             playlist.items.iter().map(PlaylistItem::track).collect()
         })
     }
+    pub(crate) fn open_editor(&mut self, id: Option<i32>, name: String) {
+        self.editor_epoch = self.editor_epoch.wrapping_add(1);
+        self.editor_open = true;
+        self.editor_id = id;
+        self.editor_name = name;
+        self.editor_cover_png = None;
+        self.editor_cover_reset = false;
+        self.message.clear();
+    }
+    pub(crate) fn close_editor(&mut self) {
+        self.editor_epoch = self.editor_epoch.wrapping_add(1);
+        self.editor_open = false;
+        self.editor_id = None;
+        self.editor_name.clear();
+        self.editor_cover_png = None;
+        self.editor_cover_reset = false;
+        self.message.clear();
+    }
+    pub(crate) fn complete_cover_pick(&mut self, epoch: u64, png: Result<Option<Vec<u8>>, String>) {
+        const COVER_LIMIT: usize = 2 * 1024 * 1024;
+        if epoch != self.editor_epoch || !self.editor_open {
+            return;
+        }
+        match png {
+            Ok(Some(bytes)) if bytes.len() <= COVER_LIMIT => {
+                self.editor_epoch = self.editor_epoch.wrapping_add(1);
+                self.editor_cover_png = Some(Arc::new(bytes));
+                self.editor_cover_reset = false;
+                self.message.clear();
+            }
+            Ok(Some(_)) => {
+                self.message = "Playlist cover exceeds 2 MiB.".into();
+            }
+            Ok(None) => {}
+            Err(error) => self.message = error,
+        }
+    }
+    pub(crate) fn reset_editor_cover(&mut self) {
+        if self.editor_open {
+            self.editor_epoch = self.editor_epoch.wrapping_add(1);
+            self.editor_cover_png = None;
+            self.editor_cover_reset = true;
+            self.message.clear();
+        }
+    }
 }
 impl PlaylistItem {
     #[must_use]
@@ -248,29 +293,11 @@ impl PlaylistsViewModel {
             }
             None => String::new(),
         };
-        self.view.editor_epoch = self.view.editor_epoch.wrapping_add(1);
-        self.view.editor_open = true;
-        self.view.editor_id = id;
-        self.view.editor_name = name;
-        self.view.editor_cover_png = None;
-        self.view.editor_cover_reset = false;
-        self.view.message.clear();
+        self.view.open_editor(id, name);
     }
-}
-
-impl PlaylistsViewModel {
     pub(crate) fn close_playlist_editor(&mut self) {
-        self.view.editor_epoch = self.view.editor_epoch.wrapping_add(1);
-        self.view.editor_open = false;
-        self.view.editor_id = None;
-        self.view.editor_name.clear();
-        self.view.editor_cover_png = None;
-        self.view.editor_cover_reset = false;
-        self.view.message.clear();
+        self.view.close_editor();
     }
-}
-
-impl PlaylistsViewModel {
     pub(crate) fn install_playlist_summary(&mut self, summary: PlaylistSummary) {
         if let Some(active) = self
             .view
@@ -291,9 +318,6 @@ impl PlaylistsViewModel {
             self.view.playlists.push(summary);
         }
     }
-}
-
-impl PlaylistsViewModel {
     pub(crate) fn install_candidates(&mut self, track: &Track) {
         self.view.candidates = track
             .difficulties
@@ -308,9 +332,6 @@ impl PlaylistsViewModel {
             })
             .collect();
     }
-}
-
-impl PlaylistsViewModel {
     pub(crate) fn playlist_image_current(&self, request: PlaylistImage) -> bool {
         self.view.playlists.iter().any(|playlist| match request {
             PlaylistImage::Custom { id, revision } => {
@@ -321,9 +342,6 @@ impl PlaylistsViewModel {
             }
         })
     }
-}
-
-impl PlaylistsViewModel {
     pub(crate) fn request_playlist_image(&mut self, request: PlaylistImage) {
         if self.playlist_image_current(request)
             && !self.images.contains(&request)
@@ -332,9 +350,6 @@ impl PlaylistsViewModel {
             self.pending_images.push_back(request);
         }
     }
-}
-
-impl PlaylistsViewModel {
     #[must_use]
     pub const fn state(&self) -> &PlaylistsState {
         &self.view
@@ -394,9 +409,6 @@ impl PlaylistsViewModel {
             sort.sort_playlist(Arc::make_mut(playlist), &mut self.tracks);
         }
     }
-}
-
-impl PlaylistsViewModel {
     #[allow(clippy::too_many_lines)] // Keep command guards and state transitions together.
     pub(crate) fn playlist_action(
         &mut self,
@@ -414,14 +426,14 @@ impl PlaylistsViewModel {
             work.effect(Effect::FinishVolume);
         }
         match action {
-            PlaylistAction::ShowLibrary => self.show_playlists(false, input, work),
+            PlaylistAction::ShowLibrary => self.show_playlists(false, work),
             PlaylistAction::ShowPlaylists | PlaylistAction::Open => {
-                self.show_playlists(true, input, work);
-                self.refresh_playlists(input, work);
+                self.show_playlists(true, work);
+                self.refresh_playlists(work);
                 if let Some(id) = self.view.active_id
                     && self.view.active.is_none()
                 {
-                    self.load_playlist(id, input, work);
+                    self.load_playlist(id, work);
                 }
             }
             PlaylistAction::Search(query) => self.view.query = query,
@@ -437,30 +449,15 @@ impl PlaylistsViewModel {
                     self.close_playlist_editor();
                 }
             }
-            PlaylistAction::SaveEditor => self.save_playlist_editor(input, work),
+            PlaylistAction::SaveEditor => self.save_playlist_editor(work),
             PlaylistAction::CompleteCoverPick { epoch, png } => {
-                if epoch == self.view.editor_epoch && self.view.editor_open && !self.view.busy {
-                    match png {
-                        Ok(Some(bytes)) if bytes.len() <= 2 * 1024 * 1024 => {
-                            self.view.editor_epoch = self.view.editor_epoch.wrapping_add(1);
-                            self.view.editor_cover_png = Some(Arc::new(bytes));
-                            self.view.editor_cover_reset = false;
-                            self.view.message.clear();
-                        }
-                        Ok(Some(_)) => {
-                            self.view.message = "Playlist cover exceeds 2 MiB.".into();
-                        }
-                        Ok(None) => {}
-                        Err(error) => self.view.message = error,
-                    }
+                if !self.view.busy {
+                    self.view.complete_cover_pick(epoch, png);
                 }
             }
             PlaylistAction::ResetEditorCover => {
-                if self.view.editor_open && !self.view.busy {
-                    self.view.editor_epoch = self.view.editor_epoch.wrapping_add(1);
-                    self.view.editor_cover_png = None;
-                    self.view.editor_cover_reset = true;
-                    self.view.message.clear();
+                if !self.view.busy {
+                    self.view.reset_editor_cover();
                 }
             }
             PlaylistAction::RequestCover { id, revision } => {
@@ -478,13 +475,8 @@ impl PlaylistsViewModel {
                     self.candidates_epoch = self.candidates_epoch.wrapping_add(1);
                 }
             }
-            PlaylistAction::Refresh => {
-                self.refresh_playlists(input, work);
-                if let Some(id) = self.view.active_id {
-                    self.load_playlist(id, input, work);
-                }
-            }
-            PlaylistAction::Select(id) => self.select_playlist(id, input, work),
+            PlaylistAction::Refresh => self.refresh_active_views(work),
+            PlaylistAction::Select(id) => self.select_playlist(id, work),
             PlaylistAction::SelectItem(id) => {
                 if self.view.showing_detail()
                     && self
@@ -506,7 +498,7 @@ impl PlaylistsViewModel {
             PlaylistAction::AddToQueue(id) => {
                 work.effect(Effect::PlaylistPlayback(PlaylistPlayback::Append(id)));
             }
-            PlaylistAction::TogglePlayback => self.toggle_playlist_playback(input, work),
+            PlaylistAction::TogglePlayback => self.toggle_playlist_playback(work),
             PlaylistAction::OpenAdd => self.open_playlist_add(input, work),
             PlaylistAction::ChooseTarget(id) => {
                 if self.view.playlists.iter().any(|playlist| playlist.id == id) {
@@ -524,28 +516,19 @@ impl PlaylistsViewModel {
                     candidate.checked = !candidate.checked;
                 }
             }
-            action => self.mutate_playlist(action, input, work),
+            action => self.mutate_playlist(action, work),
         }
-        self.emit_playlists(input, work);
+        self.emit_playlists(work);
     }
-    pub(crate) fn show_playlists(
-        &mut self,
-        visible: bool,
-        input: &PlaylistInput<'_>,
-        work: &mut Workflow<'_>,
-    ) {
+    pub(crate) fn show_playlists(&mut self, visible: bool, work: &mut Workflow<'_>) {
         if !self.set_visible(visible) {
             return;
         }
         work.effect(Effect::AdvanceMedia(false));
-        self.emit_playlists(input, work);
+        self.emit_playlists(work);
         work.effect(Effect::Selection);
     }
-    pub(crate) fn save_playlist_editor(
-        &mut self,
-        _input: &PlaylistInput<'_>,
-        work: &mut Workflow<'_>,
-    ) {
+    pub(crate) fn save_playlist_editor(&mut self, work: &mut Workflow<'_>) {
         if !self.view.editor_open || self.view.busy {
             return;
         }
@@ -601,11 +584,7 @@ impl PlaylistsViewModel {
             })
         });
     }
-    pub(crate) fn start_playlist_images(
-        &mut self,
-        _input: &PlaylistInput<'_>,
-        work: &mut Workflow<'_>,
-    ) {
+    pub(crate) fn start_playlist_images(&mut self, work: &mut Workflow<'_>) {
         let Some(api) = work.api.clone() else {
             return;
         };
@@ -628,11 +607,7 @@ impl PlaylistsViewModel {
             });
         }
     }
-    pub(crate) fn toggle_playlist_playback(
-        &self,
-        _input: &PlaylistInput<'_>,
-        work: &mut Workflow<'_>,
-    ) {
+    pub(crate) fn toggle_playlist_playback(&self, work: &mut Workflow<'_>) {
         if self.view.showing_detail() {
             work.effect(Effect::TogglePlayback);
         }
@@ -652,7 +627,7 @@ impl PlaylistsViewModel {
         self.view.open = true;
         self.view.adding = true;
         self.view.candidates.clear();
-        self.refresh_playlists(input, work);
+        self.refresh_playlists(work);
         if let Some(track) = input
             .library
             .indices
@@ -683,11 +658,13 @@ impl PlaylistsViewModel {
             });
         }
     }
-    pub(crate) fn refresh_playlist_views(
-        &mut self,
-        input: &PlaylistInput<'_>,
-        work: &mut Workflow<'_>,
-    ) {
+    fn refresh_active_views(&mut self, work: &mut Workflow<'_>) {
+        self.refresh_playlists(work);
+        if let Some(id) = self.view.active_id {
+            self.load_playlist(id, work);
+        }
+    }
+    pub(crate) fn refresh_playlist_views(&mut self, work: &mut Workflow<'_>) {
         // Import changes membership even if the library request or a pending edit fails.
         self.list_epoch = self.list_epoch.wrapping_add(1);
         self.detail_epoch = self.detail_epoch.wrapping_add(1);
@@ -695,17 +672,10 @@ impl PlaylistsViewModel {
         if self.refresh_pending {
             return;
         }
-        self.refresh_playlists(input, work);
-        if let Some(id) = self.view.active_id {
-            self.load_playlist(id, input, work);
-        }
-        self.emit_playlists(input, work);
+        self.refresh_active_views(work);
+        self.emit_playlists(work);
     }
-    pub(crate) fn refresh_playlists(
-        &mut self,
-        _input: &PlaylistInput<'_>,
-        work: &mut Workflow<'_>,
-    ) {
+    pub(crate) fn refresh_playlists(&mut self, work: &mut Workflow<'_>) {
         if self.view.busy {
             return;
         }
@@ -724,17 +694,12 @@ impl PlaylistsViewModel {
             })
         });
     }
-    pub(crate) fn select_playlist(
-        &mut self,
-        id: Option<i32>,
-        input: &PlaylistInput<'_>,
-        work: &mut Workflow<'_>,
-    ) {
+    pub(crate) fn select_playlist(&mut self, id: Option<i32>, work: &mut Workflow<'_>) {
         self.clear_detail(id);
         work.effect(Effect::AdvanceMedia(false));
-        self.emit_playlists(input, work);
+        self.emit_playlists(work);
         if let Some(id) = id {
-            self.load_playlist(id, input, work);
+            self.load_playlist(id, work);
         }
         work.emit(AppUpdate::PlaylistTracksReplaced {
             tracks: Vec::new(),
@@ -742,12 +707,7 @@ impl PlaylistsViewModel {
         });
         work.effect(Effect::Selection);
     }
-    pub(crate) fn load_playlist(
-        &mut self,
-        id: i32,
-        _input: &PlaylistInput<'_>,
-        work: &mut Workflow<'_>,
-    ) {
+    pub(crate) fn load_playlist(&mut self, id: i32, work: &mut Workflow<'_>) {
         let Some(api) = work.api.clone() else {
             return;
         };
@@ -764,12 +724,7 @@ impl PlaylistsViewModel {
             })
         });
     }
-    pub(crate) fn mutate_playlist(
-        &mut self,
-        action: PlaylistAction,
-        _input: &PlaylistInput<'_>,
-        work: &mut Workflow<'_>,
-    ) {
+    pub(crate) fn mutate_playlist(&mut self, action: PlaylistAction, work: &mut Workflow<'_>) {
         if self.view.busy {
             return;
         }
@@ -875,12 +830,12 @@ impl PlaylistsViewModel {
                     Ok(summary) => {
                         self.install_playlist_summary(summary);
                         self.close_playlist_editor();
-                        self.refresh_playlists(input, work);
+                        self.refresh_playlists(work);
                     }
                     Err(error) => self.view.message = error,
                 }
                 if let Some(id) = self.view.active_id {
-                    self.load_playlist(id, input, work);
+                    self.load_playlist(id, work);
                 }
             }
             PlaylistEvent::Candidates { epoch, result } => {
@@ -913,7 +868,7 @@ impl PlaylistsViewModel {
                         if self.view.active_id.is_some_and(|id| {
                             !self.view.playlists.iter().any(|playlist| playlist.id == id)
                         }) {
-                            self.select_playlist(None, input, work);
+                            self.select_playlist(None, work);
                         }
                     }
                     Err(error) => self.view.message = error,
@@ -951,7 +906,7 @@ impl PlaylistsViewModel {
                                     self.close_playlist_editor();
                                 }
                                 if self.view.active_id == Some(id) {
-                                    self.select_playlist(None, input, work);
+                                    self.select_playlist(None, work);
                                 }
                             }
                             Mutation::Items(playlist) => {
@@ -976,10 +931,7 @@ impl PlaylistsViewModel {
                                 }
                             }
                         }
-                        self.refresh_playlists(input, work);
-                        if let Some(id) = self.view.active_id {
-                            self.load_playlist(id, input, work);
-                        }
+                        self.refresh_active_views(work);
                     }
                     Err(error) => self.view.message = error,
                 }
@@ -987,12 +939,12 @@ impl PlaylistsViewModel {
         }
         if self.refresh_pending && !self.view.busy {
             let message = std::mem::take(&mut self.view.message);
-            self.refresh_playlist_views(input, work);
+            self.refresh_playlist_views(work);
             if !message.is_empty() {
                 self.view.message = message;
             }
         }
-        self.emit_playlists(input, work);
+        self.emit_playlists(work);
         work.effect(Effect::Selection);
     }
     pub(crate) fn install_playlist(
@@ -1011,14 +963,65 @@ impl PlaylistsViewModel {
             work.effect(Effect::AdvanceMedia(false));
         }
         self.replace_detail(playlist, tracks, input.sort);
-        self.emit_playlists(input, work);
+        self.emit_playlists(work);
         work.emit(AppUpdate::PlaylistTracksReplaced {
             tracks: self.tracks.clone(),
             invalidate_artwork: false,
         });
     }
-    pub(crate) fn emit_playlists(&self, _input: &PlaylistInput<'_>, work: &mut Workflow<'_>) {
+    pub(crate) fn emit_playlists(&self, work: &mut Workflow<'_>) {
         work.emit(AppUpdate::Playlists(self.view.clone()));
+    }
+    pub(crate) fn select_item(&mut self, id: i32) -> bool {
+        if !self.view.showing_detail() || !self.tracks.iter().any(|row| row.item_id == id) {
+            return false;
+        }
+        self.view.selected_item_id = Some(id);
+        true
+    }
+    pub(crate) fn apply_preferences(&mut self, preferences: TrackNamePreferences) {
+        for row in &mut self.tracks {
+            row.track.apply_name_preferences(preferences);
+        }
+    }
+    pub(crate) fn apply_known_dates(&mut self, dates: &HashMap<i32, i64>) -> bool {
+        let mut changed = false;
+        for row in &mut self.tracks {
+            if row.track.audio_source_id >= 0 {
+                let date = dates.get(&row.track.audio_source_id).copied();
+                changed |= row.track.last_played_at_ms != date;
+                row.track.last_played_at_ms = date;
+            }
+        }
+        if let Some(playlist) = &mut self.view.active {
+            for item in &mut Arc::make_mut(playlist).items {
+                if let Some(id) = item.audio_source_id {
+                    item.last_played_at_ms = dates.get(&id).copied();
+                }
+            }
+        }
+        changed
+    }
+    pub(crate) fn set_duration(&mut self, audio_id: i32, duration: Option<Duration>) {
+        for track in self.tracks.iter_mut().map(|row| &mut row.track) {
+            if track.audio_source_id == audio_id {
+                track.duration = duration;
+            }
+        }
+    }
+    pub(crate) fn set_track_volume(&mut self, audio_id: i32, percent: Option<u8>) {
+        for track in self.tracks.iter_mut().map(|row| &mut row.track) {
+            if track.audio_source_id == audio_id {
+                track.volume_percent = percent;
+            }
+        }
+        if let Some(playlist) = &mut self.view.active {
+            for item in &mut Arc::make_mut(playlist).items {
+                if item.audio_source_id == Some(audio_id) {
+                    item.volume_percent = percent;
+                }
+            }
+        }
     }
 }
 
@@ -1051,65 +1054,5 @@ impl PlaylistInput<'_> {
             }
         }
         work.effect(Effect::RememberDates(dates));
-    }
-}
-
-impl PlaylistsViewModel {
-    pub(crate) fn select_item(&mut self, id: i32) -> bool {
-        if !self.view.showing_detail() || !self.tracks.iter().any(|row| row.item_id == id) {
-            return false;
-        }
-        self.view.selected_item_id = Some(id);
-        true
-    }
-}
-
-impl PlaylistsViewModel {
-    pub(crate) fn apply_preferences(&mut self, preferences: TrackNamePreferences) {
-        for row in &mut self.tracks {
-            row.track.apply_name_preferences(preferences);
-        }
-    }
-    pub(crate) fn apply_known_dates(&mut self, dates: &HashMap<i32, i64>) -> bool {
-        let mut changed = false;
-        for row in &mut self.tracks {
-            if row.track.audio_source_id >= 0 {
-                let date = dates.get(&row.track.audio_source_id).copied();
-                changed |= row.track.last_played_at_ms != date;
-                row.track.last_played_at_ms = date;
-            }
-        }
-        if let Some(playlist) = &mut self.view.active {
-            for item in &mut Arc::make_mut(playlist).items {
-                if let Some(id) = item.audio_source_id {
-                    item.last_played_at_ms = dates.get(&id).copied();
-                }
-            }
-        }
-        changed
-    }
-}
-
-impl PlaylistsViewModel {
-    pub(crate) fn set_duration(&mut self, audio_id: i32, duration: Option<Duration>) {
-        for track in self.tracks.iter_mut().map(|row| &mut row.track) {
-            if track.audio_source_id == audio_id {
-                track.duration = duration;
-            }
-        }
-    }
-    pub(crate) fn set_track_volume(&mut self, audio_id: i32, percent: Option<u8>) {
-        for track in self.tracks.iter_mut().map(|row| &mut row.track) {
-            if track.audio_source_id == audio_id {
-                track.volume_percent = percent;
-            }
-        }
-        if let Some(playlist) = &mut self.view.active {
-            for item in &mut Arc::make_mut(playlist).items {
-                if item.audio_source_id == Some(audio_id) {
-                    item.volume_percent = percent;
-                }
-            }
-        }
     }
 }

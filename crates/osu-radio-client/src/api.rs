@@ -6,6 +6,18 @@ use crate::models::{
     BeatmapSet, OsuFolder, OsuFolderChanges, RegisterOsuFolder, RegisteredFolder, UserData,
 };
 
+const LONG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
+const STREAM_EVENT_LIMIT: usize = 1024 * 1024;
+const PLAYLIST_COVER_LIMIT: usize = 2 * 1024 * 1024;
+const BEATMAP_COVER_LIMIT: usize = 16 * 1024 * 1024;
+const AUDIO_DOWNLOAD_LIMIT: u64 = 256 * 1024 * 1024;
+
+enum OptionalBytes {
+    Missing,
+    TooLarge,
+    Ready(Vec<u8>),
+}
+
 /// The HTTP surface of `osu-radio-server`, with no assumption about which UI calls it.
 #[derive(Debug, Clone)]
 pub struct ApiClient {
@@ -21,42 +33,18 @@ impl ApiClient {
         mut emit: impl FnMut(crate::models::FolderDiscoveryEvent) + Send,
     ) -> Result<(), ApiError> {
         let path = "/api/user-data/osu-folders/discover";
-        let mut response = self
-            .http
-            .post(self.url(path))
-            .timeout(std::time::Duration::from_secs(3600))
-            .json(request)
-            .send()
-            .await
-            .map_err(ApiError::Transport)?;
-        if !response.status().is_success() {
-            return Err(Self::failure(path, response).await);
-        }
-        let mut buffer = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(ApiError::Transport)? {
-            for part in chunk.split_inclusive(|byte| *byte == b'\n') {
-                buffer.extend_from_slice(part);
-                if buffer.len() > 1024 * 1024 {
-                    return Err(ApiError::Protocol("Discovery event exceeds 1 MiB.".into()));
-                }
-                if buffer.last() == Some(&b'\n') {
-                    if buffer.iter().any(|byte| !byte.is_ascii_whitespace()) {
-                        let event =
-                            serde_json::from_slice(&buffer).map_err(ApiError::StreamDecode)?;
-                        let complete =
-                            matches!(event, crate::models::FolderDiscoveryEvent::Complete);
-                        emit(event);
-                        if complete {
-                            return Ok(());
-                        }
-                    }
-                    buffer.clear();
-                }
-            }
-        }
-        Err(ApiError::Protocol(
-            "Discovery ended without a completion event.".into(),
-        ))
+        self.stream_ndjson(
+            path,
+            self.http.post(self.url(path)).json(request),
+            "Discovery event exceeds 1 MiB.",
+            "Discovery ended without a completion event.",
+            |event| {
+                let complete = matches!(event, crate::models::FolderDiscoveryEvent::Complete);
+                emit(event);
+                complete
+            },
+        )
+        .await
     }
     pub async fn osu_folder_metadata(
         &self,
@@ -69,13 +57,8 @@ impl ApiClient {
     }
     pub async fn reimport_osu_folder(&self, id: i32) -> Result<OsuFolder, ApiError> {
         let path = format!("/api/user-data/osu-folders/{id}/import");
-        self.json_response(
-            &path,
-            self.http
-                .post(self.url(&path))
-                .timeout(std::time::Duration::from_secs(3600)),
-        )
-        .await
+        self.json_response(&path, self.http.post(self.url(&path)).timeout(LONG_TIMEOUT))
+            .await
     }
     async fn folder_post<T: serde::de::DeserializeOwned>(
         &self,
@@ -83,20 +66,15 @@ impl ApiClient {
         marker_path: &str,
     ) -> Result<T, ApiError> {
         let path = format!("/api/user-data/osu-folders/{operation}");
-        let response = self
-            .http
-            .post(self.url(&path))
-            .timeout(std::time::Duration::from_secs(3600))
-            .json(&crate::models::FolderMarker {
-                marker_path: marker_path.into(),
-            })
-            .send()
-            .await
-            .map_err(ApiError::Transport)?;
-        if !response.status().is_success() {
-            return Err(Self::failure(&path, response).await);
-        }
-        response.json().await.map_err(ApiError::Decode)
+        self.json_response(
+            &path,
+            self.http.post(self.url(&path)).timeout(LONG_TIMEOUT).json(
+                &crate::models::FolderMarker {
+                    marker_path: marker_path.into(),
+                },
+            ),
+        )
+        .await
     }
     pub fn new(base_url: impl Into<String>) -> Result<Self, ApiError> {
         let http = Client::builder()
@@ -134,18 +112,13 @@ impl ApiClient {
         let Some(percent) = percent else {
             return self.delete(&path).await;
         };
-        let response = self
-            .http
-            .put(self.url(&path))
-            .json(&serde_json::json!({"volume_percent": percent}))
-            .send()
-            .await
-            .map_err(ApiError::Transport)?;
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(Self::failure(&path, response).await)
-        }
+        self.empty_response(
+            &path,
+            self.http
+                .put(self.url(&path))
+                .json(&serde_json::json!({"volume_percent": percent})),
+        )
+        .await
     }
     pub async fn audio_mods(&self) -> Result<crate::models::AudioModsSettings, ApiError> {
         self.get("/api/user-data/audio-mods").await
@@ -167,18 +140,8 @@ impl ApiClient {
         let Some(profile) = profile else {
             return self.delete(&path).await;
         };
-        let response = self
-            .http
-            .put(self.url(&path))
-            .json(&profile)
-            .send()
+        self.empty_response(&path, self.http.put(self.url(&path)).json(&profile))
             .await
-            .map_err(ApiError::Transport)?;
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(Self::failure(&path, response).await)
-        }
     }
     pub async fn playback(&self) -> Result<crate::models::PlaybackAssignment, ApiError> {
         self.get("/api/playback").await
@@ -265,16 +228,67 @@ impl ApiClient {
         self.json_response(path, self.http.post(self.url(path)).json(command))
             .await
     }
+    async fn send_checked(
+        &self,
+        path: &str,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, ApiError> {
+        let response = request.send().await.map_err(ApiError::Transport)?;
+        if response.status().is_success() {
+            Ok(response)
+        } else {
+            Err(Self::failure(path, response).await)
+        }
+    }
     async fn json_response<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
         request: reqwest::RequestBuilder,
     ) -> Result<T, ApiError> {
-        let response = request.send().await.map_err(ApiError::Transport)?;
-        if !response.status().is_success() {
-            return Err(Self::failure(path, response).await);
+        self.send_checked(path, request)
+            .await?
+            .json()
+            .await
+            .map_err(ApiError::Decode)
+    }
+    async fn empty_response(
+        &self,
+        path: &str,
+        request: reqwest::RequestBuilder,
+    ) -> Result<(), ApiError> {
+        self.send_checked(path, request).await.map(|_| ())
+    }
+    async fn stream_ndjson<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        request: reqwest::RequestBuilder,
+        too_large_message: &str,
+        eof_message: &str,
+        mut on_event: impl FnMut(T) -> bool + Send,
+    ) -> Result<(), ApiError> {
+        let mut response = self
+            .send_checked(path, request.timeout(LONG_TIMEOUT))
+            .await?;
+        let mut buffer = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(ApiError::Transport)? {
+            for part in chunk.split_inclusive(|byte| *byte == b'\n') {
+                buffer.extend_from_slice(part);
+                if buffer.len() > STREAM_EVENT_LIMIT {
+                    return Err(ApiError::Protocol(too_large_message.into()));
+                }
+                if buffer.last() == Some(&b'\n') {
+                    if buffer.iter().any(|byte| !byte.is_ascii_whitespace()) {
+                        let event =
+                            serde_json::from_slice(&buffer).map_err(ApiError::StreamDecode)?;
+                        if on_event(event) {
+                            return Ok(());
+                        }
+                    }
+                    buffer.clear();
+                }
+            }
         }
-        response.json().await.map_err(ApiError::Decode)
+        Err(ApiError::Protocol(eof_message.into()))
     }
     /// Incremental assignment stream. Blank lines are heartbeats; cancellation closes the response.
     pub async fn playback_events(
@@ -282,34 +296,17 @@ impl ApiClient {
         mut emit: impl FnMut(crate::models::PlaybackAssignment) + Send,
     ) -> Result<(), ApiError> {
         let path = "/api/playback/events";
-        let mut response = self
-            .http
-            .get(self.url(path))
-            .timeout(std::time::Duration::from_secs(3600))
-            .send()
-            .await
-            .map_err(ApiError::Transport)?;
-        if !response.status().is_success() {
-            return Err(Self::failure(path, response).await);
-        }
-        let mut buffer = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(ApiError::Transport)? {
-            for part in chunk.split_inclusive(|byte| *byte == b'\n') {
-                buffer.extend_from_slice(part);
-                if buffer.len() > 1024 * 1024 {
-                    return Err(ApiError::Protocol("Playback event exceeds 1 MiB.".into()));
-                }
-                if buffer.last() == Some(&b'\n') {
-                    if buffer.iter().any(|byte| !byte.is_ascii_whitespace()) {
-                        emit(serde_json::from_slice(&buffer).map_err(ApiError::StreamDecode)?);
-                    }
-                    buffer.clear();
-                }
-            }
-        }
-        Err(ApiError::Protocol(
-            "Playback stream ended; reconnecting.".into(),
-        ))
+        self.stream_ndjson(
+            path,
+            self.http.get(self.url(path)),
+            "Playback event exceeds 1 MiB.",
+            "Playback stream ended; reconnecting.",
+            |event| {
+                emit(event);
+                false
+            },
+        )
+        .await
     }
 
     pub async fn beatmap_sets(&self) -> Result<Vec<BeatmapSet>, ApiError> {
@@ -354,40 +351,23 @@ impl ApiClient {
     }
     pub async fn playlist_cover(&self, id: i32) -> Result<Option<Vec<u8>>, ApiError> {
         let path = format!("/api/playlists/{id}/cover");
-        let mut response = self
-            .http
-            .get(self.url(&path))
-            .send()
-            .await
-            .map_err(ApiError::Transport)?;
-        if response.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if !response.status().is_success() {
-            return Err(Self::failure(&path, response).await);
-        }
-        let limit = 2 * 1024 * 1024;
-        if response
-            .content_length()
-            .is_some_and(|size| size > 2 * 1024 * 1024)
+        match self
+            .download_optional_bytes(&path, PLAYLIST_COVER_LIMIT)
+            .await?
         {
-            return Err(ApiError::Protocol("Playlist cover exceeds 2 MiB.".into()));
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(ApiError::Transport)? {
-            if bytes.len().saturating_add(chunk.len()) > limit {
-                return Err(ApiError::Protocol("Playlist cover exceeds 2 MiB.".into()));
+            OptionalBytes::Missing => Ok(None),
+            OptionalBytes::TooLarge => {
+                Err(ApiError::Protocol("Playlist cover exceeds 2 MiB.".into()))
             }
-            bytes.extend_from_slice(&chunk);
+            OptionalBytes::Ready(bytes) => Ok(Some(bytes)),
         }
-        Ok(Some(bytes))
     }
     pub async fn set_playlist_cover(
         &self,
         id: i32,
         png: Vec<u8>,
     ) -> Result<crate::models::PlaylistSummary, ApiError> {
-        if png.len() > 2 * 1024 * 1024 {
+        if png.len() > PLAYLIST_COVER_LIMIT {
             return Err(ApiError::Protocol("Playlist cover exceeds 2 MiB.".into()));
         }
         let path = format!("/api/playlists/{id}/cover");
@@ -436,32 +416,14 @@ impl ApiClient {
         .await
     }
     async fn delete(&self, path: &str) -> Result<(), ApiError> {
-        let response = self
-            .http
-            .delete(self.url(path))
-            .send()
+        self.empty_response(path, self.http.delete(self.url(path)))
             .await
-            .map_err(ApiError::Transport)?;
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(Self::failure(path, response).await)
-        }
     }
 
     pub async fn search_beatmap_sets(&self, query: &str) -> Result<Vec<BeatmapSet>, ApiError> {
         let path = "/api/beatmap-sets";
-        let response = self
-            .http
-            .get(self.url(path))
-            .query(&[("q", query)])
-            .send()
+        self.json_response(path, self.http.get(self.url(path)).query(&[("q", query)]))
             .await
-            .map_err(ApiError::Transport)?;
-        if !response.status().is_success() {
-            return Err(Self::failure(path, response).await);
-        }
-        response.json().await.map_err(ApiError::Decode)
     }
 
     pub async fn search_tracks(
@@ -469,17 +431,8 @@ impl ApiClient {
         query: &str,
     ) -> Result<Vec<crate::models::LibraryTrack>, ApiError> {
         let path = "/api/tracks";
-        let response = self
-            .http
-            .get(self.url(path))
-            .query(&[("q", query)])
-            .send()
+        self.json_response(path, self.http.get(self.url(path)).query(&[("q", query)]))
             .await
-            .map_err(ApiError::Transport)?;
-        if !response.status().is_success() {
-            return Err(Self::failure(path, response).await);
-        }
-        response.json().await.map_err(ApiError::Decode)
     }
 
     pub async fn audio_duration(&self, id: i32) -> Result<crate::models::AudioDuration, ApiError> {
@@ -489,7 +442,7 @@ impl ApiClient {
     /// Download one source without retaining the response in memory. The owned file is removed
     /// when dropped, including when the future is cancelled between chunks.
     pub async fn download_audio(&self, id: i32) -> Result<tempfile::NamedTempFile, ApiError> {
-        self.download_audio_bounded(id, 256 * 1024 * 1024, None)
+        self.download_audio_bounded(id, AUDIO_DOWNLOAD_LIMIT, None)
             .await
     }
 
@@ -501,14 +454,8 @@ impl ApiClient {
     ) -> Result<tempfile::NamedTempFile, ApiError> {
         let path = format!("/api/audio-sources/{id}/audio");
         let mut response = self
-            .http
-            .get(self.url(&path))
-            .send()
-            .await
-            .map_err(ApiError::Transport)?;
-        if !response.status().is_success() {
-            return Err(Self::failure(&path, response).await);
-        }
+            .send_checked(&path, self.http.get(self.url(&path)))
+            .await?;
         if response.content_length().is_some_and(|size| size > limit) {
             return Err(ApiError::AudioTooLarge);
         }
@@ -532,35 +479,49 @@ impl ApiClient {
         Ok(file)
     }
 
-    pub async fn cover(&self, id: i32) -> Result<Option<Vec<u8>>, ApiError> {
-        const LIMIT: usize = 16 * 1024 * 1024;
-        let path = format!("/api/beatmaps/{id}/cover");
+    async fn download_optional_bytes(
+        &self,
+        path: &str,
+        limit: usize,
+    ) -> Result<OptionalBytes, ApiError> {
         let mut response = self
             .http
-            .get(self.url(&path))
+            .get(self.url(path))
             .send()
             .await
             .map_err(ApiError::Transport)?;
         if response.status() == StatusCode::NOT_FOUND {
-            return Ok(None);
+            return Ok(OptionalBytes::Missing);
         }
         if !response.status().is_success() {
-            return Err(Self::failure(&path, response).await);
+            return Err(Self::failure(path, response).await);
         }
+        let limit_u64 = u64::try_from(limit).unwrap_or(u64::MAX);
         if response
             .content_length()
-            .is_some_and(|size| size > 16 * 1024 * 1024)
+            .is_some_and(|size| size > limit_u64)
         {
-            return Ok(None);
+            return Ok(OptionalBytes::TooLarge);
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(ApiError::Transport)? {
-            if bytes.len().saturating_add(chunk.len()) > LIMIT {
-                return Ok(None);
+            if bytes.len().saturating_add(chunk.len()) > limit {
+                return Ok(OptionalBytes::TooLarge);
             }
             bytes.extend_from_slice(&chunk);
         }
-        Ok(Some(bytes))
+        Ok(OptionalBytes::Ready(bytes))
+    }
+
+    pub async fn cover(&self, id: i32) -> Result<Option<Vec<u8>>, ApiError> {
+        let path = format!("/api/beatmaps/{id}/cover");
+        match self
+            .download_optional_bytes(&path, BEATMAP_COVER_LIMIT)
+            .await?
+        {
+            OptionalBytes::Missing | OptionalBytes::TooLarge => Ok(None),
+            OptionalBytes::Ready(bytes) => Ok(Some(bytes)),
+        }
     }
 
     pub async fn user_data(&self) -> Result<UserData, ApiError> {
@@ -607,50 +568,18 @@ impl ApiClient {
         changes: &OsuFolderChanges,
     ) -> Result<OsuFolder, ApiError> {
         let path = format!("/api/user-data/osu-folders/{id}");
-        let response = self
-            .http
-            .patch(self.url(&path))
-            .json(changes)
-            .send()
+        self.json_response(&path, self.http.patch(self.url(&path)).json(changes))
             .await
-            .map_err(ApiError::Transport)?;
-
-        if !response.status().is_success() {
-            return Err(Self::failure(&path, response).await);
-        }
-
-        response.json().await.map_err(ApiError::Decode)
     }
 
     pub async fn remove_osu_folder(&self, id: i32) -> Result<(), ApiError> {
-        let path = format!("/api/user-data/osu-folders/{id}");
-        let response = self
-            .http
-            .delete(self.url(&path))
-            .send()
+        self.delete(&format!("/api/user-data/osu-folders/{id}"))
             .await
-            .map_err(ApiError::Transport)?;
-
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            Err(Self::failure(&path, response).await)
-        }
     }
 
     async fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
-        let response = self
-            .http
-            .get(self.url(path))
-            .send()
+        self.json_response(path, self.http.get(self.url(path)))
             .await
-            .map_err(ApiError::Transport)?;
-
-        if !response.status().is_success() {
-            return Err(Self::failure(path, response).await);
-        }
-
-        response.json().await.map_err(ApiError::Decode)
     }
 
     fn url(&self, path: &str) -> String {
@@ -742,19 +671,17 @@ impl Error for ApiError {
 
 #[cfg(test)]
 mod tests {
+    use super::playlist_tests::read_request;
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     async fn serve(response: Vec<u8>) -> (ApiClient, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = ApiClient::new(format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                request.push(stream.read_u8().await.unwrap());
-            }
-            assert!(request.starts_with(b"GET /api/audio-sources/7/audio HTTP/1.1"));
+            let (request, _) = read_request(&mut stream).await;
+            assert!(request.starts_with("GET /api/audio-sources/7/audio HTTP/1.1"));
             let _ = stream.write_all(&response).await;
         });
         (api, server)
@@ -825,10 +752,7 @@ mod tests {
         let (release, held) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                request.push(stream.read_u8().await.unwrap());
-            }
+            read_request(&mut stream).await;
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial")
                 .await
@@ -858,15 +782,12 @@ mod tests {
         let api = ApiClient::new(format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                request.push(stream.read_u8().await.unwrap());
-            }
+            let (request, _) = read_request(&mut stream).await;
             stream
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]")
                 .await
                 .unwrap();
-            String::from_utf8(request).unwrap()
+            request
         });
         assert!(api.search_tracks("ЁЖ a+b%_&?#").await.unwrap().is_empty());
         assert!(

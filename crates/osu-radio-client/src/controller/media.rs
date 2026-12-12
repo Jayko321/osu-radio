@@ -13,6 +13,15 @@ pub(crate) struct MediaJob {
     pub(crate) duration_pending: bool,
     pub(crate) tasks: Vec<AbortHandle>,
 }
+impl MediaJob {
+    fn cancel_pending(&mut self) {
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
+        self.artwork_pending = false;
+        self.duration_pending = false;
+    }
+}
 struct SystemArtwork {
     audio_id: i32,
     artwork: Artwork,
@@ -50,11 +59,7 @@ impl MediaScheduler {
                 .filter(|job| job.ticket == ticket)
         {
             // A new launch cannot adopt the previous launch's in-flight response.
-            for task in job.tasks.drain(..) {
-                task.abort();
-            }
-            job.artwork_pending = false;
-            job.duration_pending = false;
+            job.cancel_pending();
             if !job.decoding {
                 self.jobs.remove(&ticket.serial);
             }
@@ -129,11 +134,7 @@ impl MediaScheduler {
             visible.clear();
         }
         for job in self.jobs.values_mut() {
-            for task in job.tasks.drain(..) {
-                task.abort();
-            }
-            job.artwork_pending = false;
-            job.duration_pending = false;
+            job.cancel_pending();
         }
         // A started decoder retains its pipeline slot until the adapter acknowledges it.
         self.jobs.retain(|_, job| job.decoding);
@@ -156,15 +157,7 @@ impl MediaScheduler {
             self.jobs.remove(&ticket.serial);
         }
     }
-}
-
-impl MediaScheduler {
-    pub(crate) fn media_wanted(
-        &self,
-        id: i32,
-        input: &MediaInput<'_>,
-        _work: &mut Workflow<'_>,
-    ) -> bool {
+    pub(crate) fn media_wanted(&self, id: i32, input: &MediaInput<'_>) -> bool {
         self.system
             .as_ref()
             .is_some_and(|system| system.audio_id == id)
@@ -236,17 +229,13 @@ impl MediaScheduler {
             .values()
             .filter(|job| {
                 job.ticket.generation != self.generation
-                    || !self.media_wanted(job.ticket.audio_id, input, work)
+                    || !self.media_wanted(job.ticket.audio_id, input)
             })
             .map(|job| job.ticket.serial)
             .collect();
         for serial in unwanted {
             if let Some(job) = self.jobs.get_mut(&serial) {
-                for task in job.tasks.drain(..) {
-                    task.abort();
-                }
-                job.artwork_pending = false;
-                job.duration_pending = false;
+                job.cancel_pending();
                 if !job.decoding {
                     self.jobs.remove(&serial);
                 }
@@ -259,7 +248,7 @@ impl MediaScheduler {
             }
         } else {
             for (id, missing) in queued {
-                if self.media_wanted(id, input, work) {
+                if self.media_wanted(id, input) {
                     self.enqueue_media(id, missing, input, work);
                 }
             }
@@ -300,7 +289,7 @@ impl MediaScheduler {
         {
             self.selected_artwork_missing = Some(missing);
         }
-        if self.media_wanted(id, input, work) {
+        if self.media_wanted(id, input) {
             self.enqueue_media(id, missing, input, work);
         }
     }
@@ -393,7 +382,7 @@ impl MediaScheduler {
             let Some((id, missing)) = self.queue.pop_front() else {
                 break;
             };
-            if !self.media_wanted(id, input, work) {
+            if !self.media_wanted(id, input) {
                 continue;
             }
             if input.track(id).is_none() {
@@ -521,61 +510,6 @@ impl MediaScheduler {
         }
         self.finish(ticket);
     }
-}
-
-pub(crate) struct MediaInput<'a> {
-    pub(crate) library: &'a super::LibraryViewModel,
-    pub(crate) playlists: &'a super::PlaylistsViewModel,
-    pub(crate) player: &'a super::PlayerViewModel,
-    pub(crate) upcoming: Option<&'a super::QueueViewModel>,
-}
-impl MediaInput<'_> {
-    pub(crate) fn track(&self, id: i32) -> Option<&Track> {
-        if self.playlists.view.showing_detail()
-            && let Some(track) = self
-                .playlists
-                .selected_track()
-                .filter(|track| track.audio_source_id == id)
-                .or_else(|| {
-                    self.playlists
-                        .tracks
-                        .iter()
-                        .find(|row| row.track.audio_source_id == id)
-                        .map(|row| &row.track)
-                })
-        {
-            return Some(track);
-        }
-        self.player
-            .current_track
-            .as_ref()
-            .filter(|track| track.audio_source_id == id)
-            .or_else(|| {
-                self.library
-                    .indices
-                    .get(&id)
-                    .and_then(|index| self.library.tracks.get(*index))
-            })
-            .or_else(|| {
-                self.upcoming.and_then(|queue| {
-                    queue
-                        .view
-                        .entries
-                        .iter()
-                        .find(|row| row.audio_source_id == Some(id))
-                        .map(|row| &row.track)
-                })
-            })
-            .or_else(|| {
-                self.player
-                    .selected_track
-                    .as_ref()
-                    .filter(|track| track.audio_source_id == id)
-            })
-    }
-}
-
-impl MediaScheduler {
     pub(crate) fn discarded(&mut self, ticket: MediaTicket) {
         if let Some(job) = self
             .jobs
@@ -632,9 +566,6 @@ impl MediaScheduler {
             self.finish(ticket);
         }
     }
-}
-
-impl MediaScheduler {
     pub(crate) fn close_queue_demand(&mut self) {
         self.queue_media.clear();
         self.visible_queue.clear();
@@ -657,5 +588,57 @@ impl MediaScheduler {
         {
             self.selected_artwork_missing = None;
         }
+    }
+}
+
+pub(crate) struct MediaInput<'a> {
+    pub(crate) library: &'a super::LibraryViewModel,
+    pub(crate) playlists: &'a super::PlaylistsViewModel,
+    pub(crate) player: &'a super::PlayerViewModel,
+    pub(crate) upcoming: Option<&'a super::QueueViewModel>,
+}
+impl<'a> MediaInput<'a> {
+    pub(crate) fn track(&self, id: i32) -> Option<&'a Track> {
+        if self.playlists.view.showing_detail()
+            && let Some(track) = self
+                .playlists
+                .selected_track()
+                .filter(|track| track.audio_source_id == id)
+                .or_else(|| {
+                    self.playlists
+                        .tracks
+                        .iter()
+                        .find(|row| row.track.audio_source_id == id)
+                        .map(|row| &row.track)
+                })
+        {
+            return Some(track);
+        }
+        self.player
+            .current_track
+            .as_ref()
+            .filter(|track| track.audio_source_id == id)
+            .or_else(|| {
+                self.library
+                    .indices
+                    .get(&id)
+                    .and_then(|index| self.library.tracks.get(*index))
+            })
+            .or_else(|| {
+                self.upcoming.and_then(|queue| {
+                    queue
+                        .view
+                        .entries
+                        .iter()
+                        .find(|row| row.audio_source_id == Some(id))
+                        .map(|row| &row.track)
+                })
+            })
+            .or_else(|| {
+                self.player
+                    .selected_track
+                    .as_ref()
+                    .filter(|track| track.audio_source_id == id)
+            })
     }
 }

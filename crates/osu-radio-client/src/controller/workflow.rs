@@ -25,7 +25,6 @@ pub(crate) enum Effect {
     },
     QueueAction(crate::view_models::QueueAction),
     QueueClosed,
-    QueueChanged,
     ReconcileMedia,
     DeferAssignment(crate::models::PlaybackAssignment),
     AssignmentHistory,
@@ -58,6 +57,20 @@ pub(crate) struct Workflow<'a> {
     pub(crate) cancel: &'a watch::Sender<bool>,
     pub(crate) effects: Vec<Effect>,
 }
+pub(crate) fn spawn_cancellable(
+    tasks: &mut JoinSet<Completed>,
+    cancel: &watch::Sender<bool>,
+    future: impl Future<Output = Completed> + Send + 'static,
+) -> AbortHandle {
+    let mut cancel = cancel.subscribe();
+    tasks.spawn(async move {
+        tokio::select! {
+            result = future => result,
+            _ = cancel.wait_for(|value| *value) => Completed::Cancelled,
+        }
+    })
+}
+
 impl Workflow<'_> {
     pub(crate) fn emit(&mut self, update: AppUpdate) {
         self.effects.push(Effect::Update(update));
@@ -69,13 +82,7 @@ impl Workflow<'_> {
         &mut self,
         future: impl Future<Output = Completed> + Send + 'static,
     ) -> AbortHandle {
-        let mut cancel = self.cancel.subscribe();
-        self.tasks.spawn(async move {
-            tokio::select! {
-                result = future => result,
-                _ = cancel.wait_for(|value| *value) => Completed::Cancelled,
-            }
-        })
+        spawn_cancellable(self.tasks, self.cancel, future)
     }
 }
 

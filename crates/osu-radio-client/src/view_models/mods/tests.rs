@@ -4,6 +4,7 @@ use crate::controller::{
     tests::{controller, track},
 };
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 type Updates = Arc<Mutex<Vec<AppUpdate>>>;
 fn latest(updates: &Updates) -> AudioModsState {
@@ -29,7 +30,7 @@ fn current(state: &Controller, id: i32, stored: Option<AudioModsProfile>) -> Aud
     state.settings.effective_mods(Some(id), stored)
 }
 fn acknowledge(state: &mut Controller, result: Result<(), String>) {
-    state.settings.mods.saving = state.settings.mods.pending.pop_front();
+    state.settings.mods.saves.saving = state.settings.mods.saves.pending.pop_front();
     state.mods_saved(result);
 }
 
@@ -186,16 +187,16 @@ async fn debounce_ack_delete_retry_and_independent_targets() {
     let deadline = state.settings.mods_deadline().unwrap();
     tokio::time::advance(Duration::from_millis(100)).await;
     edit(&mut state, &updates, ModsEdit::SetSpeed(120));
-    assert_eq!(state.settings.mods.pending.len(), 1);
+    assert_eq!(state.settings.mods.saves.pending.len(), 1);
     assert_eq!(
         state.settings.mods_deadline(),
         Some(deadline + Duration::from_millis(100))
     );
-    state.settings.mods.saving = state.settings.mods.pending.pop_front();
+    state.settings.mods.saves.saving = state.settings.mods.saves.pending.pop_front();
     edit(&mut state, &updates, ModsEdit::SetSpeed(140));
     state.mods_saved(Ok(()));
     assert_eq!(latest(&updates).selected_profile.speed_percent, 140);
-    state.settings.mods.saving = state.settings.mods.pending.pop_front();
+    state.settings.mods.saves.saving = state.settings.mods.saves.pending.pop_front();
     edit(&mut state, &updates, ModsEdit::SetSpeed(160));
     state.mods_saved(Err("superseded failure".into()));
     assert!(latest(&updates).error.is_empty());
@@ -208,9 +209,9 @@ async fn debounce_ack_delete_retry_and_independent_targets() {
     state.mods_action(ModsAction::SetIndividual(true));
     edit(&mut state, &updates, ModsEdit::CycleDt);
     // Simulate a PUT in flight, followed by a local DELETE.
-    let a = state.settings.mods.pending.pop_back().unwrap();
+    let a = state.settings.mods.saves.pending.pop_back().unwrap();
     assert!(matches!(a.change, Change::Track(1, Some(_))));
-    state.settings.mods.saving = Some(a);
+    state.settings.mods.saves.saving = Some(a);
     edit(&mut state, &updates, ModsEdit::Clear);
     state.mods_saved(Ok(()));
     assert_eq!(
@@ -218,11 +219,11 @@ async fn debounce_ack_delete_retry_and_independent_targets() {
         AudioModsProfile::default()
     );
     assert!(matches!(
-        state.settings.mods.pending.back().unwrap().change,
+        state.settings.mods.saves.pending.back().unwrap().change,
         Change::Track(1, None)
     ));
     // A DELETE ACK also cannot undo the next local activation.
-    state.settings.mods.saving = state.settings.mods.pending.pop_back();
+    state.settings.mods.saves.saving = state.settings.mods.saves.pending.pop_back();
     edit(&mut state, &updates, ModsEdit::ToggleHt);
     state.mods_saved(Ok(()));
     assert_eq!(latest(&updates).selected_profile.speed_percent, 75);
@@ -230,17 +231,18 @@ async fn debounce_ack_delete_retry_and_independent_targets() {
     state.command(AppCommand::SelectTrack(Some(2)));
     edit(&mut state, &updates, ModsEdit::ToggleHt);
     assert_eq!(
-        state.settings.mods.pending.len(),
+        state.settings.mods.saves.pending.len(),
         3,
         "settings and independent A/B targets"
     );
-    assert!(state.settings.volume.pending.is_empty());
+    assert!(state.settings.volume.saves.pending.is_empty());
     let target = latest(&updates).target.unwrap();
     state.mods_action(ModsAction::Finish(target));
     assert!(
         state
             .settings
             .mods
+            .saves
             .pending
             .iter()
             .all(|p| p.deadline == Instant::now())
@@ -381,14 +383,17 @@ async fn shutdown_case(fail: bool) {
         .unwrap()
         .unwrap();
     assert!(
-        state.settings.mods.save_task.is_some(),
+        state.settings.mods.saves.save_task.is_some(),
         "first write already in flight"
     );
     release.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(3), state.flush_mods_saves())
         .await
         .unwrap();
-    assert!(state.settings.mods.pending.is_empty() && state.settings.mods.save_task.is_none());
+    assert!(
+        state.settings.mods.saves.pending.is_empty()
+            && state.settings.mods.saves.save_task.is_none()
+    );
     let requests = server.await.unwrap();
     assert!(
         requests

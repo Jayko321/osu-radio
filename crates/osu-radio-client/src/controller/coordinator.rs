@@ -2,8 +2,8 @@
 use super::{
     AppUpdate, Arc, Completed, ConnectionStatus, Controller, Duration, LibraryViewModel,
     MediaScheduler, MediaTicket, OsuFolder, PathBuf, PlayerViewModel, PlaylistAction,
-    QueueViewModel, Session, SettingsViewModel, Track, TrackNamePreferences, TrackSort, describe,
-    media, workflow,
+    PlaylistsViewModel, QueueViewModel, Session, SettingsViewModel, Track, TrackNamePreferences,
+    TrackSort, describe, media, workflow,
 };
 #[cfg(test)]
 use crate::models::Playlist;
@@ -149,14 +149,18 @@ impl Controller {
         self.apply_effects(effects);
     }
 
+    const fn media_input(&self) -> media::MediaInput<'_> {
+        media::MediaInput {
+            library: &self.library,
+            playlists: &self.playlists,
+            player: &self.player,
+            upcoming: Some(&self.upcoming),
+        }
+    }
+
     pub(crate) const fn settings_input(&self) -> settings::SettingsInput<'_> {
         settings::SettingsInput {
-            selection: media::MediaInput {
-                library: &self.library,
-                playlists: &self.playlists,
-                player: &self.player,
-                upcoming: Some(&self.upcoming),
-            },
+            selection: self.media_input(),
             folder_sender: &self.folder_sender,
         }
     }
@@ -283,19 +287,11 @@ impl Controller {
                     self.player.set_track_volume(audio_id, percent);
                 }
                 workflow::Effect::QueueAction(action) => {
-                    self.player.commands.push_back(PendingPlayback {
-                        command: PlaybackCommand::Play {
-                            audio_source_id: None,
-                        },
-                        playlist: None,
-                        queue: Some(action),
-                        expected_token: None,
-                    });
+                    self.player
+                        .commands
+                        .push_back(PendingPlayback::queue(action));
                 }
                 workflow::Effect::QueueClosed => self.media.close_queue_demand(),
-                workflow::Effect::QueueChanged => {
-                    self.reconcile_media();
-                }
                 workflow::Effect::ReconcileMedia => self.reconcile_media(),
                 workflow::Effect::DeferAssignment(assignment) => {
                     self.settings.defer_assignment(assignment);
@@ -342,21 +338,11 @@ impl Controller {
     }
 
     pub(crate) fn emit_player(&self) {
-        let detail = self.playlists.view.showing_detail();
-        let mut presentation = self.player.presentation(
-            detail
-                .then_some(self.playlists.view.selected_item_id)
-                .flatten(),
-            !detail || self.playlists.view.selected_item().is_some(),
+        (self.emit)(AppUpdate::Player(self.player.build_presentation(
+            &self.playlists,
+            &self.settings,
             self.session.is_some(),
-            self.settings.playback_ready(),
-            self.settings
-                .selected_mods(self.player.selected_track.as_ref()),
-        );
-        if let Some(error) = &self.player.transport_error {
-            presentation.message.clone_from(error);
-        }
-        (self.emit)(AppUpdate::Player(presentation));
+        )));
     }
     pub(crate) fn toggle_playback(&mut self) {
         self.player_work(crate::view_models::player::PlayerViewModel::toggle_playback);
@@ -430,14 +416,11 @@ impl Controller {
     }
 
     pub(crate) fn update_discord(&mut self) {
-        let track = self.player.current_track.as_ref().filter(|_| {
-            self.player.assignment.as_ref().is_some_and(|assignment| {
-                assignment.playback_token == self.player.playback.playback_token
-                    && assignment.current_entry_id == self.player.playback.current_entry_id
-                    && !assignment.waiting_for_check
-                    && assignment.current_audio_source_id == self.player.playback.current_audio_id
-            })
-        });
+        let track = self
+            .player
+            .current_track
+            .as_ref()
+            .filter(|_| self.player.system_worker_current());
         self.discord.update(track, &self.player.playback);
     }
 
@@ -559,45 +542,7 @@ impl Controller {
         (self.emit)(AppUpdate::FolderStatus(self.settings.status.clone()));
     }
     pub(crate) fn track(&self, id: i32) -> Option<&Track> {
-        if self.playlists.view.showing_detail()
-            && let Some(track) = self
-                .playlists
-                .selected_track()
-                .filter(|track| track.audio_source_id == id)
-                .or_else(|| {
-                    self.playlists
-                        .tracks
-                        .iter()
-                        .find(|row| row.track.audio_source_id == id)
-                        .map(|row| &row.track)
-                })
-        {
-            return Some(track);
-        }
-        self.player
-            .current_track
-            .as_ref()
-            .filter(|track| track.audio_source_id == id)
-            .or_else(|| {
-                self.library
-                    .indices
-                    .get(&id)
-                    .and_then(|index| self.library.tracks.get(*index))
-            })
-            .or_else(|| {
-                self.upcoming
-                    .view
-                    .entries
-                    .iter()
-                    .find(|row| row.audio_source_id == Some(id))
-                    .map(|row| &row.track)
-            })
-            .or_else(|| {
-                self.player
-                    .selected_track
-                    .as_ref()
-                    .filter(|track| track.audio_source_id == id)
-            })
+        self.media_input().track(id)
     }
 
     pub(crate) fn advance_media(&mut self, invalidate_artwork: bool) {
@@ -622,7 +567,14 @@ impl Controller {
             self.duration_completed(ticket, duration);
         }
     }
-    pub(crate) fn playlist_action(&mut self, action: PlaylistAction) {
+    fn playlists_work(
+        &mut self,
+        operation: impl FnOnce(
+            &mut PlaylistsViewModel,
+            &playlists::PlaylistInput<'_>,
+            &mut workflow::Workflow<'_>,
+        ),
+    ) {
         let mut work = workflow::Workflow {
             api: self.session.as_ref().map(|session| session.api().clone()),
             tasks: &mut self.tasks,
@@ -637,109 +589,36 @@ impl Controller {
             last_played: &self.library.last_played,
             overrides: &self.settings.volume.overrides,
         };
-        self.playlists.playlist_action(action, &input, &mut work);
+        operation(&mut self.playlists, &input, &mut work);
         let effects = work.effects;
         self.apply_effects(effects);
+    }
+    pub(crate) fn playlist_action(&mut self, action: PlaylistAction) {
+        self.playlists_work(|playlists, input, work| {
+            playlists.playlist_action(action, input, work);
+        });
     }
     pub(crate) fn start_playlist_images(&mut self) {
         if self.media.gui_hidden {
             return;
         }
-        let mut work = workflow::Workflow {
-            api: self.session.as_ref().map(|session| session.api().clone()),
-            tasks: &mut self.tasks,
-            cancel: &self.cancel,
-            effects: Vec::new(),
-        };
-        let input = playlists::PlaylistInput {
-            library: &self.library,
-            preferences: self.settings.preferences.name_preferences,
-            sort: self.settings.sort,
-            durations: &self.media.durations,
-            last_played: &self.library.last_played,
-            overrides: &self.settings.volume.overrides,
-        };
-        self.playlists.start_playlist_images(&input, &mut work);
-        let effects = work.effects;
-        self.apply_effects(effects);
+        self.playlists_work(|playlists, _input, work| playlists.start_playlist_images(work));
     }
     pub(crate) fn refresh_playlist_views(&mut self) {
-        let mut work = workflow::Workflow {
-            api: self.session.as_ref().map(|session| session.api().clone()),
-            tasks: &mut self.tasks,
-            cancel: &self.cancel,
-            effects: Vec::new(),
-        };
-        let input = playlists::PlaylistInput {
-            library: &self.library,
-            preferences: self.settings.preferences.name_preferences,
-            sort: self.settings.sort,
-            durations: &self.media.durations,
-            last_played: &self.library.last_played,
-            overrides: &self.settings.volume.overrides,
-        };
-        self.playlists.refresh_playlist_views(&input, &mut work);
-        let effects = work.effects;
-        self.apply_effects(effects);
+        self.playlists_work(|playlists, _input, work| playlists.refresh_playlist_views(work));
     }
     pub(crate) fn refresh_playlists(&mut self) {
-        let mut work = workflow::Workflow {
-            api: self.session.as_ref().map(|session| session.api().clone()),
-            tasks: &mut self.tasks,
-            cancel: &self.cancel,
-            effects: Vec::new(),
-        };
-        let input = playlists::PlaylistInput {
-            library: &self.library,
-            preferences: self.settings.preferences.name_preferences,
-            sort: self.settings.sort,
-            durations: &self.media.durations,
-            last_played: &self.library.last_played,
-            overrides: &self.settings.volume.overrides,
-        };
-        self.playlists.refresh_playlists(&input, &mut work);
-        let effects = work.effects;
-        self.apply_effects(effects);
+        self.playlists_work(|playlists, _input, work| playlists.refresh_playlists(work));
     }
 
     pub(crate) fn playlist_event(&mut self, event: PlaylistEvent) {
-        let mut work = workflow::Workflow {
-            api: self.session.as_ref().map(|session| session.api().clone()),
-            tasks: &mut self.tasks,
-            cancel: &self.cancel,
-            effects: Vec::new(),
-        };
-        let input = playlists::PlaylistInput {
-            library: &self.library,
-            preferences: self.settings.preferences.name_preferences,
-            sort: self.settings.sort,
-            durations: &self.media.durations,
-            last_played: &self.library.last_played,
-            overrides: &self.settings.volume.overrides,
-        };
-        self.playlists.playlist_event(event, &input, &mut work);
-        let effects = work.effects;
-        self.apply_effects(effects);
+        self.playlists_work(|playlists, input, work| playlists.playlist_event(event, input, work));
     }
     #[cfg(test)]
     pub(crate) fn install_playlist(&mut self, playlist: Playlist) {
-        let mut work = workflow::Workflow {
-            api: self.session.as_ref().map(|session| session.api().clone()),
-            tasks: &mut self.tasks,
-            cancel: &self.cancel,
-            effects: Vec::new(),
-        };
-        let input = playlists::PlaylistInput {
-            library: &self.library,
-            preferences: self.settings.preferences.name_preferences,
-            sort: self.settings.sort,
-            durations: &self.media.durations,
-            last_played: &self.library.last_played,
-            overrides: &self.settings.volume.overrides,
-        };
-        self.playlists.install_playlist(playlist, &input, &mut work);
-        let effects = work.effects;
-        self.apply_effects(effects);
+        self.playlists_work(|playlists, input, work| {
+            playlists.install_playlist(playlist, input, work);
+        });
     }
     pub(crate) fn emit_playlists(&self) {
         (self.emit)(AppUpdate::Playlists(self.playlists.view.clone()));
@@ -1032,9 +911,6 @@ impl Controller {
             library.replace_tracks(tracks, invalidate_artwork, input, work);
         });
     }
-}
-
-impl Controller {
     pub(crate) fn load_mods(&mut self) {
         self.settings_work(SettingsViewModel::load_mods);
     }
@@ -1063,23 +939,21 @@ impl Controller {
         self.settings_work(|settings, input, work| settings.mods_saved(result, input, work));
     }
     pub(crate) async fn flush_mods_saves(&mut self) {
-        self.settings.mods.error.clear();
+        self.settings.mods.saves.error.clear();
         let mut errors = Vec::new();
         self.settings.finish_mods_editing();
         loop {
             self.start_mods_save();
-            let Some(task) = self.settings.mods.save_task.take() else {
+            let Some(task) = self.settings.mods.saves.save_task.take() else {
                 break;
             };
             self.mods_saved(task.await.unwrap_or_else(|error| Err(error.to_string())));
-            if !self.settings.mods.error.is_empty() {
-                // Attempt each target once on shutdown; keep the final error visible.
-                self.settings.mods.pending.pop_front();
-                eprintln!("{}", self.settings.mods.error);
-                errors.push(std::mem::take(&mut self.settings.mods.error));
+            if let Some(error) = self.settings.mods.saves.skip_failed() {
+                eprintln!("{error}");
+                errors.push(error);
             }
         }
-        self.settings.mods.error = errors.join("\n");
+        self.settings.mods.saves.error = errors.join("\n");
         self.settings_work(SettingsViewModel::emit_mods);
     }
 }

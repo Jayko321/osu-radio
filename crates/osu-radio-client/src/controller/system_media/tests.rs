@@ -862,11 +862,11 @@ async fn system_volume_edits_current_audio_and_uses_existing_save_lane() {
     // The GUI guard still rejects a gesture for A while B is selected.
     state.set_track_volume(1, Some(99));
     assert_eq!(state.settings.volume.overrides.get(&1), Some(&Some(17)));
-    let pending = state.settings.volume.pending.len();
+    let pending = state.settings.volume.saves.pending.len();
     for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01, 1.01] {
         state.system_media_event(Event::SetVolume(invalid));
     }
-    assert_eq!(state.settings.volume.pending.len(), pending);
+    assert_eq!(state.settings.volume.saves.pending.len(), pending);
     assert_eq!(state.settings.volume.overrides.get(&1), Some(&Some(17)));
     state.set_individual_volume(false);
     state.system_media_event(Event::SetVolume(0.4));

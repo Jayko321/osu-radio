@@ -1,12 +1,11 @@
 //! Mod editing rules and its independent, serialized persistence lane.
-use super::settings::{SettingsInput, SettingsViewModel};
+use super::settings::{SaveQueue, SettingsChange, SettingsInput, SettingsViewModel};
 use crate::controller::{AppUpdate, Completed, workflow::Workflow};
 use crate::models::{
     AudioModsMode, AudioModsPatch, AudioModsProfile, AudioModsSettings, PlaybackAssignment,
 };
-use std::collections::{HashMap, VecDeque};
-use std::time::Duration;
-use tokio::{task::JoinHandle, time::Instant};
+use std::collections::HashMap;
+use tokio::time::Instant;
 
 /// Capture from the latest state when opening an editor; never rebuild it from an audio ID.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,20 +45,7 @@ pub struct AudioModsState {
     pub selected_has_override: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Change {
-    Settings(AudioModsSettings),
-    Track(i32, Option<AudioModsProfile>),
-}
-impl Change {
-    fn same_target(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Settings(_), Self::Settings(_)) => true,
-            (Self::Track(a, _), Self::Track(b, _)) => a == b,
-            _ => false,
-        }
-    }
-}
+pub(crate) type Change = SettingsChange<AudioModsSettings, AudioModsProfile>;
 
 /// Shared by the live Settings VM and the memory-only gallery.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -184,20 +170,12 @@ fn edited_profile(mut profile: AudioModsProfile, edit: ModsEdit) -> Option<Audio
     }
     Some(profile)
 }
-#[derive(Clone)]
-pub(crate) struct Save {
-    pub change: Change,
-    pub deadline: Instant,
-}
 #[derive(Default)]
 pub(crate) struct ModsWork {
     pub editor: Editor,
     pub loaded: bool,
     pub loading: bool,
-    pub error: String,
-    pub pending: VecDeque<Save>,
-    pub saving: Option<Save>,
-    pub save_task: Option<JoinHandle<Result<(), String>>>,
+    pub saves: SaveQueue<Change>,
     pub load_request: u64,
     pub revision: u64,
 }
@@ -236,8 +214,8 @@ impl SettingsViewModel {
             settings: self.mods.editor.settings,
             loaded: self.mods.loaded,
             loading: self.mods.loading,
-            saving: self.mods.saving.is_some() || !self.mods.pending.is_empty(),
-            error: self.mods.error.clone(),
+            saving: self.mods.saves.is_saving(),
+            error: self.mods.saves.error.clone(),
             target: self
                 .mods
                 .loaded
@@ -258,7 +236,7 @@ impl SettingsViewModel {
         self.mods.editor.select(Self::selected_volume_id(input));
         if action == ModsAction::Retry {
             if self.mods.loaded {
-                self.mods.error.clear();
+                self.mods.saves.error.clear();
                 self.finish_mods_editing();
                 self.emit_mods(input, work);
             } else {
@@ -293,23 +271,7 @@ impl SettingsViewModel {
         };
         if let Some(change) = change {
             self.mods.revision = self.mods.revision.wrapping_add(1);
-            let save = Save {
-                change,
-                deadline: Instant::now()
-                    .checked_add(Duration::from_millis(200))
-                    .unwrap_or_else(Instant::now),
-            };
-            if let Some(pending) = self
-                .mods
-                .pending
-                .iter_mut()
-                .find(|p| p.change.same_target(&save.change))
-            {
-                *pending = save;
-            } else {
-                self.mods.pending.push_back(save);
-            }
-            self.mods.error.clear();
+            self.mods.saves.enqueue(change);
             self.emit_mods(input, work);
         }
     }
@@ -321,7 +283,7 @@ impl SettingsViewModel {
             return;
         };
         self.mods.loading = true;
-        self.mods.error.clear();
+        self.mods.saves.error.clear();
         self.mods.load_request = self.mods.load_request.wrapping_add(1);
         let request = self.mods.load_request;
         let revision = self.mods.revision;
@@ -352,35 +314,24 @@ impl SettingsViewModel {
                     self.mods.editor.settings = settings;
                 }
                 self.mods.loaded = true;
-                self.mods.error.clear();
+                self.mods.saves.error.clear();
                 self.release_playback_gate(work);
             }
-            Err(error) => self.mods.error = format!("Failed to load mods: {error}"),
+            Err(error) => self.mods.saves.error = format!("Failed to load mods: {error}"),
         }
         self.emit_mods(input, work);
     }
     pub(crate) fn mods_deadline(&self) -> Option<Instant> {
-        if self.mods.save_task.is_some() || !self.mods.error.is_empty() {
-            return None;
-        }
-        self.mods.pending.front().map(|save| save.deadline)
+        self.mods.saves.deadline()
     }
     pub(crate) fn start_mods_save(&mut self, input: &SettingsInput<'_>, work: &mut Workflow<'_>) {
-        if self
-            .mods_deadline()
-            .is_none_or(|deadline| deadline > Instant::now())
-        {
-            return;
-        }
         let Some(api) = work.api.clone() else {
             return;
         };
-        let Some(save) = self.mods.pending.pop_front() else {
+        let Some(change) = self.mods.saves.take_due() else {
             return;
         };
-        let change = save.change.clone();
-        self.mods.saving = Some(save);
-        self.mods.save_task = Some(tokio::spawn(async move {
+        self.mods.saves.save_task = Some(tokio::spawn(async move {
             match change {
                 Change::Settings(settings) => api
                     .update_audio_mods(&AudioModsPatch {
@@ -403,28 +354,14 @@ impl SettingsViewModel {
         input: &SettingsInput<'_>,
         work: &mut Workflow<'_>,
     ) {
-        self.mods.save_task = None;
-        let Some(save) = self.mods.saving.take() else {
-            return;
-        };
-        if let Err(error) = result
-            && !self
-                .mods
-                .pending
-                .iter()
-                .any(|p| p.change.same_target(&save.change))
-        {
-            self.mods.pending.push_front(save);
-            self.mods.error = format!("Failed to save mods: {error}");
-        }
         // ACKs never install profiles: a newer edit or DELETE may already be visible.
-        self.emit_mods(input, work);
+        if self.mods.saves.complete(result, "mods") {
+            self.emit_mods(input, work);
+        }
     }
     pub(crate) fn finish_mods_editing(&mut self) {
         self.mods.editor.invalidate();
-        for pending in &mut self.mods.pending {
-            pending.deadline = Instant::now();
-        }
+        self.mods.saves.finish_editing();
     }
 }
 

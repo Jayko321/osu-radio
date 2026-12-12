@@ -80,12 +80,6 @@ impl MockQueue {
         }))
     }
     fn reindex(&mut self) {
-        for (index, row) in std::sync::Arc::make_mut(&mut self.view.entries)
-            .iter_mut()
-            .enumerate()
-        {
-            row.position = index;
-        }
         if let Some(index) = self
             .view
             .entries
@@ -98,12 +92,12 @@ impl MockQueue {
             let remove = self.view.history_len.saturating_sub(5000);
             std::sync::Arc::make_mut(&mut self.view.entries).drain(..remove);
             self.view.history_len = self.view.history_len.saturating_sub(remove);
-            for (index, row) in std::sync::Arc::make_mut(&mut self.view.entries)
-                .iter_mut()
-                .enumerate()
-            {
-                row.position = index;
-            }
+        }
+        for (index, row) in std::sync::Arc::make_mut(&mut self.view.entries)
+            .iter_mut()
+            .enumerate()
+        {
+            row.position = index;
         }
     }
     fn next_index(&self) -> usize {

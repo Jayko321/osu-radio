@@ -1101,7 +1101,7 @@ fn mute_is_session_player_state_apart_from_every_volume_setting() {
     let (mut state, updates) = controller();
     state.replace_tracks(vec![track(1), track(2)], true);
     state.command(AppCommand::SetGlobalVolume(40));
-    state.settings.volume.pending.clear();
+    state.settings.volume.saves.pending.clear();
     let muted = |updates: &std::sync::Mutex<Vec<AppUpdate>>| {
         updates
             .lock()
@@ -1126,7 +1126,10 @@ fn mute_is_session_player_state_apart_from_every_volume_setting() {
     // No worker means no engine and no audio device.
     assert!(state.playback.is_none());
     assert_eq!(state.assignment_volume().to_bits(), 0.4_f32.to_bits());
-    assert!(state.settings.volume.pending.is_empty() && state.settings.volume.saving.is_none());
+    assert!(
+        state.settings.volume.saves.pending.is_empty()
+            && state.settings.volume.saves.saving.is_none()
+    );
     assert_eq!(
         state
             .settings
@@ -1219,14 +1222,8 @@ fn hiding_keeps_system_demand_and_discard_releases_decoder_without_poisoning_cov
         player: &state.player,
         upcoming: Some(&state.upcoming),
     };
-    let mut work = workflow::Workflow {
-        api: None,
-        tasks: &mut state.tasks,
-        cancel: &state.cancel,
-        effects: Vec::new(),
-    };
-    assert!(state.media.media_wanted(1, &input, &mut work));
-    assert!(!state.media.media_wanted(2, &input, &mut work));
+    assert!(state.media.media_wanted(1, &input));
+    assert!(!state.media.media_wanted(2, &input));
     assert!(state.media.system_artwork(Some((1, key))).is_some());
     state.command(AppCommand::MediaDiscarded(ticket));
     assert!(state.media.jobs.is_empty());

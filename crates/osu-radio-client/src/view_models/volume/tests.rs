@@ -5,6 +5,7 @@ use crate::controller::{
     tests::{controller, track},
 };
 use crate::models::{LibraryTrack, PlaybackMode};
+use tokio::time::Instant;
 
 fn assignment(id: i32, percent: Option<u8>, revision: u64) -> PlaybackAssignment {
     PlaybackAssignment {
@@ -123,7 +124,7 @@ async fn loading_blocks_audio_and_queue_transitions_receive_their_volume() {
     state.apply_assignment(assignment(1, None, 1));
     assert!(state.player.assignment.is_none() && state.playback.is_none());
     state.audio_settings_loaded(Err("offline".into()));
-    assert!(state.player.assignment.is_none() && !state.settings.volume.error.is_empty());
+    assert!(state.player.assignment.is_none() && !state.settings.volume.saves.error.is_empty());
     state.audio_settings_loaded(Ok(AudioSettings {
         individual_volume_enabled: true,
         global_volume_percent: 20,
@@ -154,13 +155,13 @@ async fn debounce_keeps_latest_serializes_targets_and_retries_without_rollback()
     let first = state.volume_deadline().unwrap();
     tokio::time::advance(Duration::from_millis(100)).await;
     state.set_global_volume(40);
-    assert_eq!(state.settings.volume.pending.len(), 1);
+    assert_eq!(state.settings.volume.saves.pending.len(), 1);
     assert_eq!(
         state.volume_deadline().unwrap(),
         first + Duration::from_millis(100)
     );
-    let save = state.settings.volume.pending.pop_front().unwrap();
-    state.settings.volume.saving = Some(save);
+    let save = state.settings.volume.saves.pending.pop_front().unwrap();
+    state.settings.volume.saves.saving = Some(save);
     state.set_global_volume(60);
     state.volume_saved(Ok(()));
     assert_eq!(
@@ -172,20 +173,20 @@ async fn debounce_keeps_latest_serializes_targets_and_retries_without_rollback()
             .global_volume_percent,
         60
     );
-    let save = state.settings.volume.pending.pop_front().unwrap();
-    state.settings.volume.saving = Some(save);
+    let save = state.settings.volume.saves.pending.pop_front().unwrap();
+    state.settings.volume.saves.saving = Some(save);
     state.set_global_volume(70);
     state.volume_saved(Err("late failure".into()));
     assert!(
-        state.settings.volume.error.is_empty(),
+        state.settings.volume.saves.error.is_empty(),
         "newer write will persist the current value"
     );
-    assert_eq!(state.settings.volume.pending.len(), 1);
-    let save = state.settings.volume.pending.pop_front().unwrap();
-    state.settings.volume.saving = Some(save);
+    assert_eq!(state.settings.volume.saves.pending.len(), 1);
+    let save = state.settings.volume.saves.pending.pop_front().unwrap();
+    state.settings.volume.saves.saving = Some(save);
     state.volume_saved(Err("offline".into()));
     assert!(state.volume_deadline().is_none());
-    assert!(state.settings.volume.error.contains("offline"));
+    assert!(state.settings.volume.saves.error.contains("offline"));
     state.retry_audio_settings();
     assert_eq!(state.volume_deadline(), Some(Instant::now()));
     assert_eq!(
@@ -202,7 +203,7 @@ async fn debounce_keeps_latest_serializes_targets_and_retries_without_rollback()
     state.command(AppCommand::SelectTrack(Some(2)));
     state.set_selected_volume(0.3);
     assert_eq!(
-        state.settings.volume.pending.len(),
+        state.settings.volume.saves.pending.len(),
         3,
         "settings plus independent A/B targets"
     );
@@ -278,7 +279,10 @@ async fn shutdown_flush_case(fail_first: bool) {
     state.command(AppCommand::SelectTrack(Some(2)));
     state.set_selected_volume(0.3);
     state.flush_volume_saves().await;
-    assert!(state.settings.volume.pending.is_empty() && state.settings.volume.save_task.is_none());
+    assert!(
+        state.settings.volume.saves.pending.is_empty()
+            && state.settings.volume.saves.save_task.is_none()
+    );
     let requests = server.await.unwrap();
     assert!(
         requests[0]

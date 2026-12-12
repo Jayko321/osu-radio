@@ -109,23 +109,11 @@ impl MockPlaylists {
             }
             None => String::new(),
         };
-        self.view.editor_epoch = self.view.editor_epoch.wrapping_add(1);
-        self.view.editor_open = true;
-        self.view.editor_id = id;
-        self.view.editor_name = name;
-        self.view.editor_cover_png = None;
-        self.view.editor_cover_reset = false;
-        self.view.message.clear();
+        self.view.open_editor(id, name);
     }
 
     fn close_editor(&mut self) {
-        self.view.editor_epoch = self.view.editor_epoch.wrapping_add(1);
-        self.view.editor_open = false;
-        self.view.editor_id = None;
-        self.view.editor_name.clear();
-        self.view.editor_cover_png = None;
-        self.view.editor_cover_reset = false;
-        self.view.message.clear();
+        self.view.close_editor();
     }
 
     fn save_editor(&mut self) {
@@ -213,28 +201,9 @@ impl MockPlaylists {
             PlaylistAction::CancelEditor => self.close_editor(),
             PlaylistAction::SaveEditor => self.save_editor(),
             PlaylistAction::CompleteCoverPick { epoch, png } => {
-                if self.view.editor_open && epoch == self.view.editor_epoch {
-                    match png {
-                        Ok(Some(bytes)) if bytes.len() <= 2 * 1024 * 1024 => {
-                            self.view.editor_epoch = self.view.editor_epoch.wrapping_add(1);
-                            self.view.editor_cover_png = Some(bytes.into());
-                            self.view.editor_cover_reset = false;
-                            self.view.message.clear();
-                        }
-                        Ok(Some(_)) => self.view.message = "Playlist cover exceeds 2 MiB.".into(),
-                        Ok(None) => {}
-                        Err(error) => self.view.message = error,
-                    }
-                }
+                self.view.complete_cover_pick(epoch, png);
             }
-            PlaylistAction::ResetEditorCover => {
-                if self.view.editor_open {
-                    self.view.editor_epoch = self.view.editor_epoch.wrapping_add(1);
-                    self.view.editor_cover_png = None;
-                    self.view.editor_cover_reset = true;
-                    self.view.message.clear();
-                }
-            }
+            PlaylistAction::ResetEditorCover => self.view.reset_editor_cover(),
             PlaylistAction::RequestCover { .. }
             | PlaylistAction::RequestArtwork { .. }
             | PlaylistAction::Refresh => {}

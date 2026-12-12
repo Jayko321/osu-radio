@@ -140,12 +140,50 @@ pub(crate) struct PendingPlayback {
     pub(crate) queue: Option<QueueAction>,
     pub(crate) expected_token: Option<u64>,
 }
+impl PendingPlayback {
+    pub(crate) const fn command(command: PlaybackCommand) -> Self {
+        Self {
+            command,
+            playlist: None,
+            queue: None,
+            expected_token: None,
+        }
+    }
+    pub(crate) const fn token_bound(command: PlaybackCommand, token: u64) -> Self {
+        Self {
+            command,
+            playlist: None,
+            queue: None,
+            expected_token: Some(token),
+        }
+    }
+    pub(crate) const fn playlist(playlist: PlaylistPlayback) -> Self {
+        Self {
+            command: PlaybackCommand::Play {
+                audio_source_id: None,
+            },
+            playlist: Some(playlist),
+            queue: None,
+            expected_token: None,
+        }
+    }
+    pub(crate) const fn queue(action: QueueAction) -> Self {
+        Self {
+            command: PlaybackCommand::Play {
+                audio_source_id: None,
+            },
+            playlist: None,
+            queue: Some(action),
+            expected_token: None,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests;
 
 impl QueueViewModel {
-    pub(crate) fn emit_queue(&self, _input: &QueueInput<'_>, work: &mut Workflow<'_>) {
+    pub(crate) fn emit_queue(&self, work: &mut Workflow<'_>) {
         work.emit(AppUpdate::Queue(self.view.clone()));
     }
     pub(crate) fn set_queue_visible(
@@ -167,7 +205,7 @@ impl QueueViewModel {
             work.effect(Effect::ReconcileMedia);
         }
     }
-    pub(crate) fn refresh_queue(&mut self, input: &QueueInput<'_>, work: &mut Workflow<'_>) {
+    pub(crate) fn refresh_queue(&mut self, _input: &QueueInput<'_>, work: &mut Workflow<'_>) {
         if !self.open {
             return;
         }
@@ -179,12 +217,12 @@ impl QueueViewModel {
         let Some(api) = work.api.clone() else {
             self.view.loading = false;
             self.view.message = "Connect to the server to view the queue.".into();
-            self.emit_queue(input, work);
+            self.emit_queue(work);
             return;
         };
         self.view.loading = true;
         self.view.message.clear();
-        self.emit_queue(input, work);
+        self.emit_queue(work);
         self.task = Some(work.task(async move {
             Completed::Queue {
                 request,
@@ -244,22 +282,13 @@ impl QueueViewModel {
                 self.view.message = error;
             }
         }
-        work.effect(Effect::QueueChanged);
-        self.emit_queue(input, work);
+        work.effect(Effect::ReconcileMedia);
+        self.emit_queue(work);
     }
     #[must_use]
     pub const fn state(&self) -> &QueueView {
         &self.view
     }
-}
-
-pub(crate) struct QueueInput<'a> {
-    pub(crate) selection: crate::controller::media::MediaInput<'a>,
-    pub(crate) preferences: crate::TrackNamePreferences,
-    pub(crate) durations: &'a std::collections::HashMap<i32, Option<Duration>>,
-}
-
-impl QueueViewModel {
     pub(crate) fn apply_preferences(&mut self, preferences: crate::TrackNamePreferences) {
         for track in Arc::make_mut(&mut self.view.entries)
             .iter_mut()
@@ -268,9 +297,6 @@ impl QueueViewModel {
             track.apply_name_preferences(preferences);
         }
     }
-}
-
-impl QueueViewModel {
     pub(crate) fn set_duration(&mut self, audio_id: i32, duration: Option<Duration>) {
         for track in Arc::make_mut(&mut self.view.entries)
             .iter_mut()
@@ -281,19 +307,16 @@ impl QueueViewModel {
             }
         }
     }
-}
-
-impl QueueViewModel {
     pub(crate) fn operation_status(
         &mut self,
         busy: bool,
         error: Option<String>,
-        input: &QueueInput<'_>,
+        _input: &QueueInput<'_>,
         work: &mut Workflow<'_>,
     ) {
         self.view.busy = busy;
         self.view.operation_error = error;
-        self.emit_queue(input, work);
+        self.emit_queue(work);
     }
     pub(crate) fn action(
         &mut self,
@@ -312,8 +335,14 @@ impl QueueViewModel {
             self.view.operation_error = None;
             work.effect(Effect::QueueAction(action));
         }
-        self.emit_queue(input, work);
+        self.emit_queue(work);
     }
+}
+
+pub(crate) struct QueueInput<'a> {
+    pub(crate) selection: crate::controller::media::MediaInput<'a>,
+    pub(crate) preferences: crate::TrackNamePreferences,
+    pub(crate) durations: &'a std::collections::HashMap<i32, Option<Duration>>,
 }
 
 #[cfg(test)]

@@ -114,9 +114,6 @@ impl LibraryViewModel {
             track.apply_name_preferences(preferences);
         }
     }
-}
-
-impl LibraryViewModel {
     pub(crate) fn load_library(
         &mut self,
         delay: Duration,
@@ -181,16 +178,16 @@ impl LibraryViewModel {
         work.emit(AppUpdate::LibrarySelected(self.selected));
         work.effect(Effect::Selection);
     }
+    fn record_last_played(&mut self, id: i32, date: i64) {
+        let known = self.last_played.entry(id).or_insert(date);
+        *known = (*known).max(date);
+    }
     pub(crate) fn merge_last_played(&mut self, tracks: &mut [Track]) {
         for track in tracks.iter() {
             if track.audio_source_id >= 0
                 && let Some(date) = track.last_played_at_ms
             {
-                let known = self
-                    .last_played
-                    .entry(track.audio_source_id)
-                    .or_insert(date);
-                *known = (*known).max(date);
+                self.record_last_played(track.audio_source_id, date);
             }
         }
         for track in tracks {
@@ -199,14 +196,6 @@ impl LibraryViewModel {
             }
         }
     }
-}
-
-pub(crate) struct LibraryInput<'a> {
-    pub(crate) player: &'a super::PlayerViewModel,
-    pub(crate) settings: &'a super::SettingsViewModel,
-    pub(crate) media: &'a crate::controller::media::MediaScheduler,
-}
-impl LibraryViewModel {
     pub(crate) fn loaded(
         &mut self,
         request: u64,
@@ -228,13 +217,9 @@ impl LibraryViewModel {
         }
         work.emit(AppUpdate::LibraryStatus(self.status.clone()));
     }
-}
-
-impl LibraryViewModel {
     pub(crate) fn remember_dates(&mut self, dates: Vec<(i32, i64)>) {
         for (id, date) in dates {
-            let known = self.last_played.entry(id).or_insert(date);
-            *known = (*known).max(date);
+            self.record_last_played(id, date);
         }
     }
     pub(crate) fn apply_known_dates(&mut self) -> bool {
@@ -248,9 +233,6 @@ impl LibraryViewModel {
         }
         changed
     }
-}
-
-impl LibraryViewModel {
     pub(crate) fn connection_pending(&mut self) {
         self.status = OperationStatus {
             loading: true,
@@ -264,9 +246,6 @@ impl LibraryViewModel {
     pub(crate) fn connection_failed(&mut self, error: String) {
         self.status = failure(error, SettingsRetry::Load);
     }
-}
-
-impl LibraryViewModel {
     pub(crate) fn set_duration(&mut self, audio_id: i32, duration: Option<Duration>) {
         for track in &mut self.tracks {
             if track.audio_source_id == audio_id {
@@ -281,6 +260,12 @@ impl LibraryViewModel {
             }
         }
     }
+}
+
+pub(crate) struct LibraryInput<'a> {
+    pub(crate) player: &'a super::PlayerViewModel,
+    pub(crate) settings: &'a super::SettingsViewModel,
+    pub(crate) media: &'a crate::controller::media::MediaScheduler,
 }
 
 #[cfg(test)]

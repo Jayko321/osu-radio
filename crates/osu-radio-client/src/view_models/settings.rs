@@ -1,6 +1,6 @@
 //! Settings state stays usable without a server; adapters own storage I/O only.
 use super::folders::{FolderEvent, Scan};
-use super::volume::{Change, Save};
+use super::volume::Change;
 use super::{
     AudioSettingsState, FolderAction, FolderSelection, FolderSelectionRow, Track,
     TrackNamePreferences, TrackSort, folders::SelectionWork, volume::VolumeWork,
@@ -10,9 +10,135 @@ use crate::controller::{AppUpdate, Completed, OperationStatus, SettingsRetry, fa
 use crate::models::{AudioSettings, PlaybackAssignment};
 use crate::{DiscoverFolders, DiscoveryDepth, FolderDiscoveryEvent, RegisterOsuFolder, describe};
 use crate::{Loading, OsuFolder};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::Duration;
-use tokio::time::Instant;
+use tokio::{task::JoinHandle, time::Instant};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SettingsChange<S, T> {
+    Settings(S),
+    Track(i32, Option<T>),
+}
+impl<S, T> SettingsChange<S, T> {
+    pub(crate) const fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Settings(_), Self::Settings(_)) => true,
+            (Self::Track(a, _), Self::Track(b, _)) => *a == *b,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Save<C> {
+    pub(crate) change: C,
+    pub(crate) deadline: Instant,
+}
+
+/// Debounced, target-coalesced persistence lane shared by volume and audio-mod settings.
+pub(crate) struct SaveQueue<C> {
+    pub(crate) error: String,
+    pub(crate) pending: VecDeque<Save<C>>,
+    pub(crate) saving: Option<Save<C>>,
+    pub(crate) save_task: Option<JoinHandle<Result<(), String>>>,
+}
+impl<C> Default for SaveQueue<C> {
+    fn default() -> Self {
+        Self {
+            error: String::new(),
+            pending: VecDeque::new(),
+            saving: None,
+            save_task: None,
+        }
+    }
+}
+impl<S, T> SaveQueue<SettingsChange<S, T>> {
+    pub(crate) fn is_saving(&self) -> bool {
+        self.saving.is_some() || !self.pending.is_empty()
+    }
+    pub(crate) fn enqueue(&mut self, change: SettingsChange<S, T>) {
+        let save = Save {
+            change,
+            deadline: Instant::now()
+                .checked_add(Duration::from_millis(200))
+                .unwrap_or_else(Instant::now),
+        };
+        if let Some(pending) = self
+            .pending
+            .iter_mut()
+            .find(|p| p.change.same_target(&save.change))
+        {
+            *pending = save;
+        } else {
+            self.pending.push_back(save);
+        }
+        self.error.clear();
+    }
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        if self.save_task.is_some() || !self.error.is_empty() {
+            return None;
+        }
+        self.pending.front().map(|save| save.deadline)
+    }
+    pub(crate) fn finish_editing(&mut self) {
+        for pending in &mut self.pending {
+            pending.deadline = Instant::now();
+        }
+    }
+    pub(crate) fn take_due(&mut self) -> Option<SettingsChange<S, T>>
+    where
+        S: Clone,
+        T: Clone,
+    {
+        if self
+            .deadline()
+            .is_none_or(|deadline| deadline > Instant::now())
+        {
+            return None;
+        }
+        let save = self.pending.pop_front()?;
+        let change = save.change.clone();
+        self.saving = Some(save);
+        Some(change)
+    }
+    pub(crate) fn complete(&mut self, result: Result<(), String>, label: &str) -> bool {
+        self.save_task = None;
+        let Some(save) = self.saving.take() else {
+            return false;
+        };
+        if let Err(error) = result
+            && !self
+                .pending
+                .iter()
+                .any(|p| p.change.same_target(&save.change))
+        {
+            self.pending.push_front(save);
+            self.error = format!("Failed to save {label}: {error}");
+        }
+        true
+    }
+    pub(crate) fn skip_failed(&mut self) -> Option<String> {
+        if self.error.is_empty() {
+            return None;
+        }
+        // Attempt every independent target once at close, even if one final write fails.
+        self.pending.pop_front();
+        Some(std::mem::take(&mut self.error))
+    }
+}
+
+fn volume_to_percent(volume: f64) -> Option<u8> {
+    if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
+        return None;
+    }
+    #[allow(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )] // Validated finite 0..=1, rounded to 0..=100.
+    Some((volume * 100.0).round() as u8)
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SettingsPreferences {
@@ -78,9 +204,6 @@ impl SettingsViewModel {
         self.selected_folder = id;
         true
     }
-}
-
-impl SettingsViewModel {
     pub(crate) fn cancel_selection(&mut self) {
         for scan in self.selection.scans.drain().map(|(_, scan)| scan) {
             scan.task.abort();
@@ -91,9 +214,13 @@ impl SettingsViewModel {
         self.selection.queue.clear();
         self.selection.epoch = self.selection.epoch.wrapping_add(1);
     }
-}
-
-impl SettingsViewModel {
+    fn upsert_folder(&mut self, folder: OsuFolder) {
+        if let Some(existing) = self.folders.iter_mut().find(|row| row.id == folder.id) {
+            *existing = folder;
+        } else {
+            self.folders.push(folder);
+        }
+    }
     pub(crate) fn merge_candidate(
         &mut self,
         kind: String,
@@ -135,16 +262,7 @@ impl SettingsViewModel {
             error: None,
         });
     }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum SettingsGroup {
-    Unicode,
-    Discord,
-}
-
-impl SettingsViewModel {
-    pub(crate) fn emit_selection_state(&self, _input: &SettingsInput<'_>, work: &mut Workflow<'_>) {
+    pub(crate) fn emit_selection_state(&self, work: &mut Workflow<'_>) {
         work.emit(AppUpdate::FolderSelection(self.selection.state.clone()));
     }
     pub(crate) fn open_selection(&mut self, input: &SettingsInput<'_>, work: &mut Workflow<'_>) {
@@ -156,22 +274,18 @@ impl SettingsViewModel {
             open: true,
             ..Default::default()
         };
-        self.reconcile_selection(input, work);
+        self.reconcile_selection(work);
         self.discover_selection(DiscoverFolders::default(), false, input, work);
     }
-    pub(crate) fn close_selection(&mut self, input: &SettingsInput<'_>, work: &mut Workflow<'_>) {
+    pub(crate) fn close_selection(&mut self, _input: &SettingsInput<'_>, work: &mut Workflow<'_>) {
         if self.selection.state.applying {
             return;
         }
         self.cancel_selection();
         self.selection.state = FolderSelection::default();
-        self.emit_selection_state(input, work);
+        self.emit_selection_state(work);
     }
-    pub(crate) fn reconcile_selection(
-        &mut self,
-        input: &SettingsInput<'_>,
-        work: &mut Workflow<'_>,
-    ) {
+    pub(crate) fn reconcile_selection(&mut self, work: &mut Workflow<'_>) {
         if !self.selection.state.open {
             return;
         }
@@ -195,7 +309,7 @@ impl SettingsViewModel {
                 );
             }
         }
-        self.emit_selection_state(input, work);
+        self.emit_selection_state(work);
     }
     pub(crate) fn discover_selection(
         &mut self,
@@ -235,15 +349,15 @@ impl SettingsViewModel {
             },
         );
         self.selection.state.discovering = true;
-        self.emit_selection_state(input, work);
+        self.emit_selection_state(work);
     }
-    pub(crate) fn browse_selection(&mut self, input: &SettingsInput<'_>, work: &mut Workflow<'_>) {
+    pub(crate) fn browse_selection(&mut self, _input: &SettingsInput<'_>, work: &mut Workflow<'_>) {
         let state = &mut self.selection.state;
         if !state.open || state.applying || state.picking {
             return;
         }
         state.picking = true;
-        self.emit_selection_state(input, work);
+        self.emit_selection_state(work);
         work.emit(AppUpdate::FolderSelectionPickerRequested(
             self.selection.epoch,
         ));
@@ -274,32 +388,26 @@ impl SettingsViewModel {
                 work,
             );
         } else {
-            self.emit_selection_state(input, work);
+            self.emit_selection_state(work);
         }
     }
     pub(crate) fn toggle_selection(
         &mut self,
         path: &str,
-        input: &SettingsInput<'_>,
+        _input: &SettingsInput<'_>,
         work: &mut Workflow<'_>,
     ) {
-        self.stage_selection(path, false, input, work);
+        self.stage_selection(path, false, work);
     }
     pub(crate) fn refresh_selection(
         &mut self,
         path: &str,
-        input: &SettingsInput<'_>,
+        _input: &SettingsInput<'_>,
         work: &mut Workflow<'_>,
     ) {
-        self.stage_selection(path, true, input, work);
+        self.stage_selection(path, true, work);
     }
-    pub(crate) fn stage_selection(
-        &mut self,
-        path: &str,
-        refresh: bool,
-        input: &SettingsInput<'_>,
-        work: &mut Workflow<'_>,
-    ) {
+    pub(crate) fn stage_selection(&mut self, path: &str, refresh: bool, work: &mut Workflow<'_>) {
         if !self.selection.state.open || self.selection.state.applying {
             return;
         }
@@ -327,13 +435,13 @@ impl SettingsViewModel {
                 Some(action)
             };
             row.error = None;
-            self.emit_selection_state(input, work);
+            self.emit_selection_state(work);
         }
     }
     pub(crate) fn retry_count(
         &mut self,
         path: &str,
-        input: &SettingsInput<'_>,
+        _input: &SettingsInput<'_>,
         work: &mut Workflow<'_>,
     ) {
         if !self.selection.state.open || self.selection.state.applying {
@@ -348,7 +456,7 @@ impl SettingsViewModel {
         {
             row.count = Loading::Pending;
             self.selection.queue.push_back(path.into());
-            self.emit_selection_state(input, work);
+            self.emit_selection_state(work);
         }
     }
     pub(crate) fn start_counts(&mut self, _input: &SettingsInput<'_>, work: &mut Workflow<'_>) {
@@ -400,31 +508,22 @@ impl SettingsViewModel {
         self.selection.changed = false;
         self.selection.state.applying = true;
         self.selection.state.message.clear();
-        self.emit_selection_state(input, work);
+        self.emit_selection_state(work);
         let epoch = self.selection.epoch;
         let sender = input.folder_sender.clone();
         work.task(async move {
             for (action, path, id) in actions {
-                let result = match action {
-                    FolderAction::Add => api.import_osu_folder(&path).await.map(Some),
-                    FolderAction::Refresh => {
-                        if let Some(id) = id {
-                            api.reimport_osu_folder(id).await.map(Some)
-                        } else {
-                            Err(crate::ApiError::Protocol(
-                                "Missing registered folder ID.".into(),
-                            ))
-                        }
+                let result = match (action, id) {
+                    (FolderAction::Add, _) => api.import_osu_folder(&path).await.map(Some),
+                    (FolderAction::Refresh, Some(id)) => {
+                        api.reimport_osu_folder(id).await.map(Some)
                     }
-                    FolderAction::Remove => {
-                        if let Some(id) = id {
-                            api.remove_osu_folder(id).await.map(|()| None)
-                        } else {
-                            Err(crate::ApiError::Protocol(
-                                "Missing registered folder ID.".into(),
-                            ))
-                        }
+                    (FolderAction::Remove, Some(id)) => {
+                        api.remove_osu_folder(id).await.map(|()| None)
                     }
+                    (FolderAction::Refresh | FolderAction::Remove, None) => Err(
+                        crate::ApiError::Protocol("Missing registered folder ID.".into()),
+                    ),
                 }
                 .map_err(|error| describe(&error));
                 let _ = sender.send(FolderEvent::Applied {
@@ -441,7 +540,6 @@ impl SettingsViewModel {
         &mut self,
         path: &str,
         result: Result<Option<OsuFolder>, String>,
-        _input: &SettingsInput<'_>,
         work: &mut Workflow<'_>,
     ) {
         if let Some(row) = self
@@ -458,15 +556,7 @@ impl SettingsViewModel {
                     row.error = None;
                     if let Some(folder) = folder {
                         row.registered_id = Some(folder.id);
-                        if let Some(stored) = self
-                            .folders
-                            .iter_mut()
-                            .find(|stored| stored.id == folder.id)
-                        {
-                            *stored = folder;
-                        } else {
-                            self.folders.push(folder);
-                        }
+                        self.upsert_folder(folder);
                     } else {
                         let id = row.registered_id.take();
                         self.folders.retain(|folder| Some(folder.id) != id);
@@ -555,7 +645,7 @@ impl SettingsViewModel {
                 }
             }
             FolderEvent::Applied { path, result, .. } => {
-                self.selection_applied(&path, result, input, work);
+                self.selection_applied(&path, result, work);
             }
             FolderEvent::ApplyDone { .. } => {
                 self.selection.state.applying = false;
@@ -577,7 +667,7 @@ impl SettingsViewModel {
                 self.selection.state.message = "Some changes failed. Successful changes are saved; Apply retries the remaining rows.".into();
             }
         }
-        self.emit_selection_state(input, work);
+        self.emit_selection_state(work);
     }
     pub(crate) fn refresh_folders(&mut self, _input: &SettingsInput<'_>, work: &mut Workflow<'_>) {
         let Some(api) = work.api.clone() else {
@@ -642,11 +732,11 @@ impl SettingsViewModel {
     pub(crate) fn replace_folders(
         &mut self,
         folders: Vec<OsuFolder>,
-        input: &SettingsInput<'_>,
+        _input: &SettingsInput<'_>,
         work: &mut Workflow<'_>,
     ) {
         self.replace_folder_rows(folders);
-        self.reconcile_selection(input, work);
+        self.reconcile_selection(work);
         work.emit(AppUpdate::FoldersReplaced(self.folders.clone()));
         work.emit(AppUpdate::FolderSelected(self.selected_folder));
     }
@@ -662,7 +752,7 @@ impl SettingsViewModel {
             return;
         };
         self.volume.loading = true;
-        self.volume.error.clear();
+        self.volume.saves.error.clear();
         self.emit_volume(input, work);
         work.task(async move {
             Completed::AudioSettings(api.audio_settings().await.map_err(|error| describe(&error)))
@@ -678,11 +768,11 @@ impl SettingsViewModel {
         match result {
             Ok(settings) => {
                 self.volume.settings = Some(settings);
-                self.volume.error.clear();
+                self.volume.saves.error.clear();
                 self.release_playback_gate(work);
             }
             Err(error) => {
-                self.volume.error = format!("Failed to load volume settings: {error}");
+                self.volume.saves.error = format!("Failed to load volume settings: {error}");
             }
         }
         self.emit_volume(input, work);
@@ -710,8 +800,8 @@ impl SettingsViewModel {
             settings: self.volume.settings.unwrap_or_default(),
             loaded: self.volume.settings.is_some(),
             loading: self.volume.loading,
-            saving: self.volume.saving.is_some() || !self.volume.pending.is_empty(),
-            error: self.volume.error.clone(),
+            saving: self.volume.saves.is_saving(),
+            error: self.volume.saves.error.clone(),
             selected_audio_id: id,
             selected_volume_percent: self.effective_percent(id, stored),
             selected_has_override: stored.is_some(),
@@ -723,23 +813,7 @@ impl SettingsViewModel {
         input: &SettingsInput<'_>,
         work: &mut Workflow<'_>,
     ) {
-        let save = Save {
-            change,
-            deadline: Instant::now()
-                .checked_add(Duration::from_millis(200))
-                .unwrap_or_else(Instant::now),
-        };
-        if let Some(pending) = self
-            .volume
-            .pending
-            .iter_mut()
-            .find(|p| p.change.same_target(&save.change))
-        {
-            *pending = save;
-        } else {
-            self.volume.pending.push_back(save);
-        }
-        self.volume.error.clear();
+        self.volume.saves.enqueue(change);
         work.effect(Effect::CurrentVolume);
         self.emit_volume(input, work);
     }
@@ -781,15 +855,9 @@ impl SettingsViewModel {
         input: &SettingsInput<'_>,
         work: &mut Workflow<'_>,
     ) {
-        if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
+        let Some(percent) = volume_to_percent(f64::from(volume)) else {
             return;
-        }
-        #[allow(
-            clippy::as_conversions,
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss
-        )] // Validated finite 0..1, rounded to 0..100.
-        let percent = (volume * 100.0).round() as u8;
+        };
         if self
             .volume
             .settings
@@ -826,19 +894,12 @@ impl SettingsViewModel {
         input: &SettingsInput<'_>,
         work: &mut Workflow<'_>,
     ) {
-        if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
+        let Some(percent) = volume_to_percent(volume) else {
             return;
-        }
+        };
         let Some(settings) = self.volume.settings else {
             return;
         };
-        #[allow(
-            clippy::as_conversions,
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss
-        )]
-        // Validated finite 0..1, rounded to 0..100 before any state change.
-        let percent = (volume * 100.0).round() as u8;
         if settings.individual_volume_enabled {
             if let Some(id) = input
                 .selection
@@ -876,28 +937,20 @@ impl SettingsViewModel {
         if self.volume.settings.is_none() {
             self.load_audio_settings(input, work);
         } else {
-            self.volume.error.clear();
+            self.volume.saves.error.clear();
             self.finish_volume_editing();
             self.emit_volume(input, work);
         }
     }
     pub(crate) fn start_volume_save(&mut self, input: &SettingsInput<'_>, work: &mut Workflow<'_>) {
-        if self
-            .volume_deadline()
-            .is_none_or(|deadline| deadline > Instant::now())
-        {
-            return;
-        }
         let Some(api) = work.api.clone() else {
             return;
         };
-        let Some(save) = self.volume.pending.pop_front() else {
+        let Some(change) = self.volume.saves.take_due() else {
             return;
         };
-        let change = save.change.clone();
-        self.volume.saving = Some(save);
         // This write has its own handle: shutdown awaits it before stopping the backend.
-        self.volume.save_task = Some(tokio::spawn(async move {
+        self.volume.saves.save_task = Some(tokio::spawn(async move {
             match change {
                 Change::Settings(settings) => {
                     api.update_audio_settings(&settings).await.map(|_| ())
@@ -914,22 +967,10 @@ impl SettingsViewModel {
         input: &SettingsInput<'_>,
         work: &mut Workflow<'_>,
     ) {
-        self.volume.save_task = None;
-        let Some(save) = self.volume.saving.take() else {
-            return;
-        };
-        if let Err(error) = result
-            && !self
-                .volume
-                .pending
-                .iter()
-                .any(|p| p.change.same_target(&save.change))
-        {
-            self.volume.pending.push_front(save);
-            self.volume.error = format!("Failed to save volume: {error}");
-        }
         // Responses acknowledge writes only; they never overwrite a newer local edit.
-        self.emit_volume(input, work);
+        if self.volume.saves.complete(result, "volume") {
+            self.emit_volume(input, work);
+        }
     }
     pub(crate) fn selected_volume_id(input: &SettingsInput<'_>) -> Option<i32> {
         if input.selection.playlists.view.showing_detail() {
@@ -990,41 +1031,23 @@ impl SettingsViewModel {
         }
     }
     pub(crate) fn begin_volume_flush(&mut self) {
-        self.volume.error.clear();
+        self.volume.saves.error.clear();
         self.finish_volume_editing();
     }
     pub(crate) const fn take_volume_save_task(
         &mut self,
     ) -> Option<tokio::task::JoinHandle<Result<(), String>>> {
-        self.volume.save_task.take()
+        self.volume.saves.save_task.take()
     }
     pub(crate) fn skip_failed_volume_save(&mut self) -> Option<String> {
-        if self.volume.error.is_empty() {
-            return None;
-        }
-        // Attempt every independent target once at close, even if one final write fails.
-        self.volume.pending.pop_front();
-        Some(std::mem::take(&mut self.volume.error))
+        self.volume.saves.skip_failed()
     }
     pub(crate) fn finish_volume_editing(&mut self) {
-        for pending in &mut self.volume.pending {
-            pending.deadline = Instant::now();
-        }
+        self.volume.saves.finish_editing();
     }
     pub(crate) fn volume_deadline(&self) -> Option<Instant> {
-        if self.volume.save_task.is_some() || !self.volume.error.is_empty() {
-            return None;
-        }
-        self.volume.pending.front().map(|save| save.deadline)
+        self.volume.saves.deadline()
     }
-}
-
-pub(crate) struct SettingsInput<'a> {
-    pub(crate) selection: crate::controller::media::MediaInput<'a>,
-    pub(crate) folder_sender: &'a tokio::sync::mpsc::UnboundedSender<super::folders::FolderEvent>,
-}
-
-impl SettingsViewModel {
     pub(crate) fn folders_loaded(
         &mut self,
         result: Result<Vec<OsuFolder>, String>,
@@ -1048,11 +1071,7 @@ impl SettingsViewModel {
         match result {
             Ok(folder) => {
                 self.selected_folder = Some(folder.id);
-                if let Some(existing) = self.folders.iter_mut().find(|row| row.id == folder.id) {
-                    *existing = folder;
-                } else {
-                    self.folders.push(folder);
-                }
+                self.upsert_folder(folder);
                 work.emit(AppUpdate::FoldersReplaced(self.folders.clone()));
                 work.emit(AppUpdate::FolderSelected(self.selected_folder));
             }
@@ -1077,9 +1096,6 @@ impl SettingsViewModel {
         self.sort = sort;
         true
     }
-}
-
-impl SettingsViewModel {
     pub(crate) fn connection_pending(&mut self) {
         self.status = OperationStatus {
             loading: true,
@@ -1093,4 +1109,15 @@ impl SettingsViewModel {
     pub(crate) fn connection_failed(&mut self, error: String) {
         self.status = failure(error, SettingsRetry::Load);
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum SettingsGroup {
+    Unicode,
+    Discord,
+}
+
+pub(crate) struct SettingsInput<'a> {
+    pub(crate) selection: crate::controller::media::MediaInput<'a>,
+    pub(crate) folder_sender: &'a tokio::sync::mpsc::UnboundedSender<super::folders::FolderEvent>,
 }
