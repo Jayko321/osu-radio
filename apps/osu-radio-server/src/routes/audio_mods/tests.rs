@@ -357,7 +357,10 @@ async fn api_client_reads_and_saves_profiles_through_the_real_router() {
         .add_playlist_items(playlist.id, &[tracks[0].difficulties[0].beatmap_id])
         .await
         .unwrap();
-    assert_eq!(playlist.items[0].track().mods, Some(profile));
+    assert_eq!(
+        osu_radio_client::Track::from_playlist_item(&playlist.items[0]).mods,
+        Some(profile)
+    );
     api.append_queue(&[id]).await.unwrap();
     let entry = api.queue().await.unwrap().entries.remove(0);
     assert_eq!(

@@ -2987,6 +2987,7 @@ dependencies = [
  "discord-rich-presence",
  "osu-radio-media-controls",
  "osu-radio-player",
+ "radio-protocol",
  "reqwest",
  "serde",
  "serde_json",
@@ -3043,6 +3044,7 @@ dependencies = [
  "image",
  "osu-radio-client",
  "radio-core",
+ "radio-protocol",
  "radio-services",
  "serde",
  "serde_json",
@@ -3381,6 +3383,15 @@ dependencies = [
  "sha2 0.11.0",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "radio-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "utoipa",
 ]
 
 [[package]]

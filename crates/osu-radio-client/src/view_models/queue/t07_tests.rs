@@ -21,6 +21,8 @@ fn snapshot(entries: Vec<QueueEntry>, revision: u64) -> QueueState {
         history_len: 1,
         mode: PlaybackMode::Paused,
         waiting_for_check: false,
+        shuffle: false,
+        repeat: crate::models::RepeatMode::Off,
         revision,
         playback_token: 10,
     }

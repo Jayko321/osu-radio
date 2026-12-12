@@ -625,7 +625,7 @@ async fn maximum_entry_id_roundtrips_in_queue_playback_and_ndjson_encoding() {
     let maximum = radio_services::QueueEntryId::new(i64::MAX).unwrap();
     snapshot.entries[0].entry.id = maximum;
     snapshot.current_entry_id = Some(maximum);
-    let wire = serde_json::to_value(QueueResponse::from(snapshot)).unwrap();
+    let wire = serde_json::to_value(wire_queue_state(snapshot).unwrap()).unwrap();
     let client: osu_radio_client::models::QueueState =
         serde_json::from_value(wire.clone()).unwrap();
     assert_eq!(
@@ -635,9 +635,7 @@ async fn maximum_entry_id_roundtrips_in_queue_playback_and_ndjson_encoding() {
     assert_eq!(wire["entries"][0]["id"], "9223372036854775807");
     let mut assignment = state.services().queue().playback().await.unwrap();
     assignment.current_entry_id = Some(maximum);
-    let response = PlaybackResponse::from_assignment(&state, assignment)
-        .await
-        .unwrap();
+    let response = wire_assignment(&state, assignment).await.unwrap();
     let client: osu_radio_client::models::PlaybackAssignment =
         serde_json::from_str(&crate::routes::ndjson_line(&response).unwrap()).unwrap();
     assert_eq!(client.current_entry_id.unwrap().get(), i64::MAX);

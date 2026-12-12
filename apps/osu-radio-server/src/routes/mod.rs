@@ -8,18 +8,9 @@ pub(crate) mod tracks;
 pub(crate) mod user_data;
 
 use axum::Router;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::Serialize;
 
 use crate::state::AppState;
-
-/// Distinguishes an absent JSON field from one explicitly supplied (including `null` for `Option<Option<T>>`).
-pub(super) fn deserialize_present<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    T: Deserialize<'de>,
-    D: Deserializer<'de>,
-{
-    T::deserialize(deserializer).map(Some)
-}
 
 pub(super) fn ndjson_line<T: Serialize>(value: &T) -> Result<String, serde_json::Error> {
     serde_json::to_string(value).map(|mut json| {

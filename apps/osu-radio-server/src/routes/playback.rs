@@ -7,356 +7,185 @@ use axum::{
     http::header,
     response::{IntoResponse, Response},
 };
-use radio_services::{PlaybackAssignment, PlaybackCommand, QueueError, QueueSnapshot};
-use serde::{Deserialize, Serialize};
+use radio_protocol::{
+    PlaybackAssignment, PlaybackCommand, PlaybackMode, QueueAppendRequest, QueueAvailability,
+    QueueEntry, QueueEntryId, QueueItemRef, QueueMoveRequest, QueuePlacement, QueueState,
+    RepeatMode,
+};
+use radio_services::{QueueError, QueueSnapshot, probe_source_duration};
 
-use super::tracks::TrackResponse;
+use super::{audio_mods::wire_mods_profile, tracks::wire_track};
 use crate::{error::ApiError, state::AppState};
-use radio_services::probe_source_duration;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) enum PlaybackMode {
-    Stopped,
-    Paused,
-    Playing,
+const fn wire_playback_mode(mode: radio_services::PlaybackMode) -> PlaybackMode {
+    match mode {
+        radio_services::PlaybackMode::Stopped => PlaybackMode::Stopped,
+        radio_services::PlaybackMode::Paused => PlaybackMode::Paused,
+        radio_services::PlaybackMode::Playing => PlaybackMode::Playing,
+    }
 }
 
-impl From<radio_services::PlaybackMode> for PlaybackMode {
-    fn from(mode: radio_services::PlaybackMode) -> Self {
-        match mode {
-            radio_services::PlaybackMode::Stopped => Self::Stopped,
-            radio_services::PlaybackMode::Paused => Self::Paused,
-            radio_services::PlaybackMode::Playing => Self::Playing,
+const fn wire_repeat_mode(mode: radio_services::RepeatMode) -> RepeatMode {
+    match mode {
+        radio_services::RepeatMode::Off => RepeatMode::Off,
+        radio_services::RepeatMode::All => RepeatMode::All,
+        radio_services::RepeatMode::One => RepeatMode::One,
+    }
+}
+
+const fn service_repeat_mode(mode: RepeatMode) -> radio_services::RepeatMode {
+    match mode {
+        RepeatMode::Off => radio_services::RepeatMode::Off,
+        RepeatMode::All => radio_services::RepeatMode::All,
+        RepeatMode::One => radio_services::RepeatMode::One,
+    }
+}
+
+const fn wire_availability(value: radio_services::QueueAvailability) -> QueueAvailability {
+    match value {
+        radio_services::QueueAvailability::Checking => QueueAvailability::Checking,
+        radio_services::QueueAvailability::Available => QueueAvailability::Available,
+        radio_services::QueueAvailability::Unavailable => QueueAvailability::Unavailable,
+    }
+}
+
+fn service_entry_id(id: QueueEntryId) -> Result<radio_services::QueueEntryId, ApiError> {
+    radio_services::QueueEntryId::new(id.get()).map_err(ApiError::from)
+}
+
+fn wire_entry_id(id: radio_services::QueueEntryId) -> Result<QueueEntryId, ApiError> {
+    QueueEntryId::new(id.get()).map_err(|message| ApiError::from(anyhow::anyhow!(message)))
+}
+
+fn wire_queue_entry(snapshot: radio_services::QueueSnapshotEntry) -> Result<QueueEntry, ApiError> {
+    let entry = snapshot.entry;
+    Ok(QueueEntry {
+        id: wire_entry_id(entry.id)?,
+        position: entry.position,
+        audio_source_id: entry.audio_source_id,
+        playlist_item_id: entry.playlist_item_id,
+        title: entry.title,
+        title_unicode: entry.title_unicode,
+        artist: entry.artist,
+        artist_unicode: entry.artist_unicode,
+        difficulty_name: entry.difficulty_name,
+        beatmap_id: entry.beatmap_id,
+        beatmap_set_id: entry.beatmap_set_id,
+        cover_beatmap_id: entry.cover_beatmap_id,
+        availability: wire_availability(entry.availability),
+        last_played_at_ms: snapshot.last_played_at_ms,
+        volume_percent: snapshot.volume_percent,
+        mods: snapshot.mods.map(wire_mods_profile),
+    })
+}
+
+fn wire_queue_state(queue: QueueSnapshot) -> Result<QueueState, ApiError> {
+    Ok(QueueState {
+        entries: queue
+            .entries
+            .into_iter()
+            .map(wire_queue_entry)
+            .collect::<Result<Vec<_>, _>>()?,
+        current_entry_id: queue.current_entry_id.map(wire_entry_id).transpose()?,
+        history_len: queue.history_len,
+        mode: wire_playback_mode(queue.mode),
+        waiting_for_check: queue.waiting_for_check,
+        shuffle: queue.shuffle,
+        repeat: wire_repeat_mode(queue.repeat),
+        revision: queue.revision,
+        playback_token: queue.playback_token,
+    })
+}
+
+const fn service_queue_item(item: QueueItemRef) -> radio_services::QueueItemRef {
+    match item {
+        QueueItemRef::Audio { audio_source_id } => {
+            radio_services::QueueItemRef::Audio(audio_source_id)
+        }
+        QueueItemRef::PlaylistItem {
+            playlist_id,
+            item_id,
+        } => radio_services::QueueItemRef::PlaylistItem {
+            playlist_id,
+            item_id,
+        },
+    }
+}
+
+const fn service_queue_placement(placement: QueuePlacement) -> radio_services::QueuePlacement {
+    match placement {
+        QueuePlacement::End => radio_services::QueuePlacement::End,
+        QueuePlacement::Next => radio_services::QueuePlacement::Next,
+    }
+}
+
+const fn service_command(command: &PlaybackCommand) -> radio_services::PlaybackCommand {
+    match *command {
+        PlaybackCommand::Play { audio_source_id } => {
+            radio_services::PlaybackCommand::Play { audio_source_id }
+        }
+        PlaybackCommand::Pause => radio_services::PlaybackCommand::Pause,
+        PlaybackCommand::PauseIfCurrent { playback_token } => {
+            radio_services::PlaybackCommand::PauseIfCurrent { playback_token }
+        }
+        PlaybackCommand::Stop => radio_services::PlaybackCommand::Stop,
+        PlaybackCommand::Next => radio_services::PlaybackCommand::Next,
+        PlaybackCommand::Previous => radio_services::PlaybackCommand::Previous,
+        PlaybackCommand::Started { playback_token } => {
+            radio_services::PlaybackCommand::Started { playback_token }
+        }
+        PlaybackCommand::Finished { playback_token } => {
+            radio_services::PlaybackCommand::Finished { playback_token }
+        }
+        PlaybackCommand::Failed { playback_token } => {
+            radio_services::PlaybackCommand::Failed { playback_token }
+        }
+        PlaybackCommand::SetShuffle { enabled } => {
+            radio_services::PlaybackCommand::SetShuffle { enabled }
+        }
+        PlaybackCommand::SetRepeat { mode } => {
+            radio_services::PlaybackCommand::SetRepeat(service_repeat_mode(mode))
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) enum RepeatMode {
-    Off,
-    All,
-    One,
-}
-
-impl From<radio_services::RepeatMode> for RepeatMode {
-    fn from(mode: radio_services::RepeatMode) -> Self {
-        match mode {
-            radio_services::RepeatMode::Off => Self::Off,
-            radio_services::RepeatMode::All => Self::All,
-            radio_services::RepeatMode::One => Self::One,
-        }
-    }
-}
-
-impl From<RepeatMode> for radio_services::RepeatMode {
-    fn from(mode: RepeatMode) -> Self {
-        match mode {
-            RepeatMode::Off => Self::Off,
-            RepeatMode::All => Self::All,
-            RepeatMode::One => Self::One,
-        }
-    }
-}
-
-/// A positive BIGINT carried as a decimal string, never a JSON number.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "String")]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-#[cfg_attr(feature = "docs", schema(value_type = String, pattern = "^0*[1-9][0-9]*$", example = "9223372036854775807"))]
-pub(crate) struct EntryId(radio_services::QueueEntryId);
-
-impl TryFrom<String> for EntryId {
-    type Error = &'static str;
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("Expected a positive decimal i64 string");
-        }
-        value
-            .parse::<i64>()
-            .ok()
-            .and_then(|id| radio_services::QueueEntryId::new(id).ok())
-            .map(Self)
-            .ok_or("Expected a positive decimal i64 string")
-    }
-}
-impl From<EntryId> for String {
-    fn from(id: EntryId) -> Self {
-        id.0.to_string()
-    }
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) enum Availability {
-    Checking,
-    Available,
-    Unavailable,
-}
-impl From<radio_services::QueueAvailability> for Availability {
-    fn from(value: radio_services::QueueAvailability) -> Self {
-        match value {
-            radio_services::QueueAvailability::Checking => Self::Checking,
-            radio_services::QueueAvailability::Available => Self::Available,
-            radio_services::QueueAvailability::Unavailable => Self::Unavailable,
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) struct QueueEntryResponse {
-    id: EntryId,
-    position: usize,
-    #[cfg_attr(feature = "docs", schema(required = true))]
-    audio_source_id: Option<i32>,
-    #[cfg_attr(feature = "docs", schema(required = true))]
-    playlist_item_id: Option<i32>,
-    #[cfg_attr(feature = "docs", schema(required = true))]
-    title: Option<String>,
-    #[cfg_attr(feature = "docs", schema(required = true))]
-    title_unicode: Option<String>,
-    #[cfg_attr(feature = "docs", schema(required = true))]
-    artist: Option<String>,
-    #[cfg_attr(feature = "docs", schema(required = true))]
-    artist_unicode: Option<String>,
-    #[cfg_attr(feature = "docs", schema(required = true))]
-    difficulty_name: Option<String>,
-    #[cfg_attr(feature = "docs", schema(required = true))]
-    beatmap_id: Option<i32>,
-    #[cfg_attr(feature = "docs", schema(required = true))]
-    beatmap_set_id: Option<i32>,
-    #[cfg_attr(feature = "docs", schema(required = true))]
-    cover_beatmap_id: Option<i32>,
-    availability: Availability,
-    #[cfg_attr(feature = "docs", schema(required = true))]
-    last_played_at_ms: Option<i64>,
-    #[cfg_attr(feature = "docs", schema(required = true))]
-    volume_percent: Option<u8>,
-    #[cfg_attr(feature = "docs", schema(required = true))]
-    mods: Option<super::audio_mods::AudioModsProfile>,
-}
-impl From<radio_services::QueueSnapshotEntry> for QueueEntryResponse {
-    fn from(snapshot: radio_services::QueueSnapshotEntry) -> Self {
-        let entry = snapshot.entry;
-        Self {
-            id: EntryId(entry.id),
-            position: entry.position,
-            audio_source_id: entry.audio_source_id,
-            playlist_item_id: entry.playlist_item_id,
-            title: entry.title,
-            title_unicode: entry.title_unicode,
-            artist: entry.artist,
-            artist_unicode: entry.artist_unicode,
-            difficulty_name: entry.difficulty_name,
-            beatmap_id: entry.beatmap_id,
-            beatmap_set_id: entry.beatmap_set_id,
-            cover_beatmap_id: entry.cover_beatmap_id,
-            availability: entry.availability.into(),
-            last_played_at_ms: snapshot.last_played_at_ms,
-            volume_percent: snapshot.volume_percent,
-            mods: snapshot.mods.map(Into::into),
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) struct QueueResponse {
-    entries: Vec<QueueEntryResponse>,
-    #[cfg_attr(feature = "docs", schema(required = true))]
-    current_entry_id: Option<EntryId>,
-    history_len: usize,
-    mode: PlaybackMode,
-    waiting_for_check: bool,
-    shuffle: bool,
-    repeat: RepeatMode,
-    revision: u64,
-    playback_token: u64,
-}
-impl From<QueueSnapshot> for QueueResponse {
-    fn from(queue: QueueSnapshot) -> Self {
-        Self {
-            entries: queue.entries.into_iter().map(Into::into).collect(),
-            current_entry_id: queue.current_entry_id.map(EntryId),
-            history_len: queue.history_len,
-            mode: queue.mode.into(),
-            waiting_for_check: queue.waiting_for_check,
-            shuffle: queue.shuffle,
-            repeat: queue.repeat.into(),
-            revision: queue.revision,
-            playback_token: queue.playback_token,
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-#[allow(clippy::struct_excessive_bools)] // Mirrors independent JSON flags of the wire contract.
-pub(crate) struct PlaybackResponse {
-    #[cfg_attr(feature = "docs", schema(required = true))]
-    current_entry_id: Option<EntryId>,
-    #[cfg_attr(feature = "docs", schema(required = true))]
-    availability: Option<Availability>,
-    waiting_for_check: bool,
-    #[cfg_attr(feature = "docs", schema(required = true))]
-    volume_percent: Option<u8>,
-    #[cfg_attr(feature = "docs", schema(required = true))]
-    mods: Option<super::audio_mods::AudioModsProfile>,
-    #[cfg_attr(feature = "docs", schema(required = true))]
-    current_audio_source_id: Option<i32>,
-    #[cfg_attr(feature = "docs", schema(required = true))]
-    current_playlist_item_id: Option<i32>,
-    #[cfg_attr(feature = "docs", schema(required = true))]
-    track: Option<TrackResponse>,
-    #[cfg_attr(feature = "docs", schema(required = true))]
-    duration_ms: Option<u64>,
-    mode: PlaybackMode,
-    shuffle: bool,
-    repeat: RepeatMode,
-    revision: u64,
-    playback_token: u64,
-    can_next: bool,
-    can_previous: bool,
-}
-
-impl PlaybackResponse {
-    async fn from_assignment(
-        state: &AppState,
-        assignment: PlaybackAssignment,
-    ) -> Result<Self, ApiError> {
-        let duration_ms = if assignment.availability
-            == Some(radio_services::QueueAvailability::Available)
-            && !assignment.waiting_for_check
-            && let Some(id) = assignment.current_audio_source_id
-        {
-            if let Some(source) = state.services().audio_sources().get(id).await? {
-                probe_source_duration(source.s_type).await?
-            } else {
-                None
-            }
+async fn wire_assignment(
+    state: &AppState,
+    assignment: radio_services::PlaybackAssignment,
+) -> Result<PlaybackAssignment, ApiError> {
+    let duration_ms = if assignment.availability
+        == Some(radio_services::QueueAvailability::Available)
+        && !assignment.waiting_for_check
+        && let Some(id) = assignment.current_audio_source_id
+    {
+        if let Some(source) = state.services().audio_sources().get(id).await? {
+            probe_source_duration(source.s_type).await?
         } else {
             None
-        };
-        Ok(Self {
-            current_entry_id: assignment.current_entry_id.map(EntryId),
-            availability: assignment.availability.map(Into::into),
-            waiting_for_check: assignment.waiting_for_check,
-            volume_percent: assignment.volume_percent,
-            mods: assignment.mods.map(Into::into),
-            current_audio_source_id: assignment.current_audio_source_id,
-            current_playlist_item_id: assignment.current_playlist_item_id,
-            track: assignment.track.map(TrackResponse::from),
-            duration_ms,
-            mode: assignment.mode.into(),
-            shuffle: assignment.shuffle,
-            repeat: assignment.repeat.into(),
-            revision: assignment.revision,
-            playback_token: assignment.playback_token,
-            can_next: assignment.can_next,
-            can_previous: assignment.can_previous,
-        })
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) struct AppendRequest {
-    items: Vec<QueueItem>,
-    placement: Placement,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) enum QueueItem {
-    Audio { audio_source_id: i32 },
-    PlaylistItem { playlist_id: i32, item_id: i32 },
-}
-impl From<QueueItem> for radio_services::QueueItemRef {
-    fn from(item: QueueItem) -> Self {
-        match item {
-            QueueItem::Audio { audio_source_id } => Self::Audio(audio_source_id),
-            QueueItem::PlaylistItem {
-                playlist_id,
-                item_id,
-            } => Self::PlaylistItem {
-                playlist_id,
-                item_id,
-            },
         }
-    }
-}
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) enum Placement {
-    End,
-    Next,
-}
-impl From<Placement> for radio_services::QueuePlacement {
-    fn from(placement: Placement) -> Self {
-        match placement {
-            Placement::End => Self::End,
-            Placement::Next => Self::Next,
-        }
-    }
-}
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) struct MoveRequest {
-    #[serde(deserialize_with = "required_anchor")]
-    #[cfg_attr(feature = "docs", schema(required = true))]
-    before_entry_id: Option<EntryId>,
-}
-fn required_anchor<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<EntryId>, D::Error> {
-    Option::deserialize(d)
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) enum CommandRequest {
-    Play { audio_source_id: Option<i32> },
-    Pause { playback_token: Option<u64> },
-    Stop,
-    Next,
-    Previous,
-    Started { playback_token: u64 },
-    Finished { playback_token: u64 },
-    Failed { playback_token: u64 },
-    SetShuffle { enabled: bool },
-    SetRepeat { mode: RepeatMode },
-}
-
-impl From<CommandRequest> for PlaybackCommand {
-    fn from(command: CommandRequest) -> Self {
-        match command {
-            CommandRequest::Play { audio_source_id } => Self::Play { audio_source_id },
-            CommandRequest::Pause {
-                playback_token: None,
-            } => Self::Pause,
-            CommandRequest::Pause {
-                playback_token: Some(playback_token),
-            } => Self::PauseIfCurrent { playback_token },
-            CommandRequest::Stop => Self::Stop,
-            CommandRequest::Next => Self::Next,
-            CommandRequest::Previous => Self::Previous,
-            CommandRequest::Started { playback_token } => Self::Started { playback_token },
-            CommandRequest::Finished { playback_token } => Self::Finished { playback_token },
-            CommandRequest::Failed { playback_token } => Self::Failed { playback_token },
-            CommandRequest::SetShuffle { enabled } => Self::SetShuffle { enabled },
-            CommandRequest::SetRepeat { mode } => Self::SetRepeat(mode.into()),
-        }
-    }
+    } else {
+        None
+    };
+    Ok(PlaybackAssignment {
+        current_entry_id: assignment.current_entry_id.map(wire_entry_id).transpose()?,
+        availability: assignment.availability.map(wire_availability),
+        waiting_for_check: assignment.waiting_for_check,
+        volume_percent: assignment.volume_percent,
+        mods: assignment.mods.map(wire_mods_profile),
+        current_audio_source_id: assignment.current_audio_source_id,
+        current_playlist_item_id: assignment.current_playlist_item_id,
+        track: assignment.track.map(wire_track),
+        duration_ms,
+        mode: wire_playback_mode(assignment.mode),
+        shuffle: assignment.shuffle,
+        repeat: wire_repeat_mode(assignment.repeat),
+        revision: assignment.revision,
+        playback_token: assignment.playback_token,
+        can_next: assignment.can_next,
+        can_previous: assignment.can_previous,
+    })
 }
 
 fn queue_error(error: anyhow::Error) -> ApiError {
@@ -371,37 +200,35 @@ fn queue_error(error: anyhow::Error) -> ApiError {
 
 pub(super) async fn committed_response(
     state: &AppState,
-    assignment: PlaybackAssignment,
-) -> Result<Json<PlaybackResponse>, ApiError> {
+    assignment: radio_services::PlaybackAssignment,
+) -> Result<Json<PlaybackAssignment>, ApiError> {
     // Notify immediately after commit, before duration probing can fail or be cancelled.
     state.publish_playback(assignment.revision);
     state.wake_queue_checks();
-    Ok(Json(
-        PlaybackResponse::from_assignment(state, assignment).await?,
-    ))
+    Ok(Json(wire_assignment(state, assignment).await?))
 }
 
 #[cfg_attr(feature = "docs", utoipa::path(get, path = "/api/queue", tag = "playback",
-    responses((status = OK, body = QueueResponse), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))))]
-pub(crate) async fn get_queue(
-    State(state): State<AppState>,
-) -> Result<Json<QueueResponse>, ApiError> {
-    Ok(Json(state.services().queue().snapshot().await?.into()))
+    responses((status = OK, body = QueueState), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))))]
+pub(crate) async fn get_queue(State(state): State<AppState>) -> Result<Json<QueueState>, ApiError> {
+    Ok(Json(wire_queue_state(
+        state.services().queue().snapshot().await?,
+    )?))
 }
 
 #[cfg_attr(feature = "docs", utoipa::path(post, path = "/api/queue/items", tag = "playback",
-    request_body = AppendRequest, responses((status = OK, body = PlaybackResponse),
+    request_body = QueueAppendRequest, responses((status = OK, body = PlaybackAssignment),
     (status = BAD_REQUEST, body = crate::error::ApiErrorBody), (status = NOT_FOUND, body = crate::error::ApiErrorBody), (status = UNPROCESSABLE_ENTITY), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))))]
 pub(crate) async fn append_items(
     State(state): State<AppState>,
-    Json(request): Json<AppendRequest>,
-) -> Result<Json<PlaybackResponse>, ApiError> {
+    Json(request): Json<QueueAppendRequest>,
+) -> Result<Json<PlaybackAssignment>, ApiError> {
     let assignment = state
         .services()
         .queue()
         .insert(
-            request.items.into_iter().map(Into::into).collect(),
-            request.placement.into(),
+            request.items.into_iter().map(service_queue_item).collect(),
+            service_queue_placement(request.placement),
         )
         .await
         .map_err(queue_error)?;
@@ -409,71 +236,74 @@ pub(crate) async fn append_items(
 }
 
 #[cfg_attr(feature = "docs", utoipa::path(delete, path = "/api/queue", tag = "playback",
-    responses((status = OK, body = PlaybackResponse), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))))]
+    responses((status = OK, body = PlaybackAssignment), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))))]
 pub(crate) async fn clear_queue(
     State(state): State<AppState>,
-) -> Result<Json<PlaybackResponse>, ApiError> {
+) -> Result<Json<PlaybackAssignment>, ApiError> {
     let assignment = state.services().queue().clear().await?;
     committed_response(&state, assignment).await
 }
 
 #[cfg_attr(feature = "docs", utoipa::path(post, path = "/api/queue/items/{entry_id}/play", tag = "playback",
-    params(("entry_id" = EntryId, Path)), responses((status = OK, body = PlaybackResponse),
+    params(("entry_id" = QueueEntryId, Path)), responses((status = OK, body = PlaybackAssignment),
     (status = BAD_REQUEST, body = crate::error::ApiErrorBody), (status = NOT_FOUND, body = crate::error::ApiErrorBody),
     (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))))]
 pub(crate) async fn play_entry(
     State(state): State<AppState>,
-    Path(entry_id): Path<EntryId>,
-) -> Result<Json<PlaybackResponse>, ApiError> {
+    Path(entry_id): Path<QueueEntryId>,
+) -> Result<Json<PlaybackAssignment>, ApiError> {
     let assignment = state
         .services()
         .queue()
-        .play_entry(entry_id.0)
+        .play_entry(service_entry_id(entry_id)?)
         .await
         .map_err(queue_error)?;
     committed_response(&state, assignment).await
 }
 
 #[cfg_attr(feature = "docs", utoipa::path(patch, path = "/api/queue/items/{entry_id}", tag = "playback",
-    params(("entry_id" = EntryId, Path)), request_body = MoveRequest, responses((status = OK, body = PlaybackResponse),
+    params(("entry_id" = QueueEntryId, Path)), request_body = QueueMoveRequest, responses((status = OK, body = PlaybackAssignment),
     (status = BAD_REQUEST, body = crate::error::ApiErrorBody), (status = NOT_FOUND, body = crate::error::ApiErrorBody),
     (status = UNPROCESSABLE_ENTITY), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))))]
 pub(crate) async fn move_entry(
     State(state): State<AppState>,
-    Path(entry_id): Path<EntryId>,
-    Json(request): Json<MoveRequest>,
-) -> Result<Json<PlaybackResponse>, ApiError> {
+    Path(entry_id): Path<QueueEntryId>,
+    Json(request): Json<QueueMoveRequest>,
+) -> Result<Json<PlaybackAssignment>, ApiError> {
     let assignment = state
         .services()
         .queue()
-        .move_entry(entry_id.0, request.before_entry_id.map(|id| id.0))
+        .move_entry(
+            service_entry_id(entry_id)?,
+            request.before_entry_id.map(service_entry_id).transpose()?,
+        )
         .await
         .map_err(queue_error)?;
     committed_response(&state, assignment).await
 }
 
 #[cfg_attr(feature = "docs", utoipa::path(delete, path = "/api/queue/items/{entry_id}", tag = "playback",
-    params(("entry_id" = EntryId, Path)), responses((status = OK, body = PlaybackResponse),
+    params(("entry_id" = QueueEntryId, Path)), responses((status = OK, body = PlaybackAssignment),
     (status = BAD_REQUEST, body = crate::error::ApiErrorBody), (status = NOT_FOUND, body = crate::error::ApiErrorBody),
     (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))))]
 pub(crate) async fn remove_entry(
     State(state): State<AppState>,
-    Path(entry_id): Path<EntryId>,
-) -> Result<Json<PlaybackResponse>, ApiError> {
+    Path(entry_id): Path<QueueEntryId>,
+) -> Result<Json<PlaybackAssignment>, ApiError> {
     let assignment = state
         .services()
         .queue()
-        .remove_entry(entry_id.0)
+        .remove_entry(service_entry_id(entry_id)?)
         .await
         .map_err(queue_error)?;
     committed_response(&state, assignment).await
 }
 
 #[cfg_attr(feature = "docs", utoipa::path(delete, path = "/api/queue/upcoming", tag = "playback",
-    responses((status = OK, body = PlaybackResponse), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))))]
+    responses((status = OK, body = PlaybackAssignment), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))))]
 pub(crate) async fn clear_upcoming(
     State(state): State<AppState>,
-) -> Result<Json<PlaybackResponse>, ApiError> {
+) -> Result<Json<PlaybackAssignment>, ApiError> {
     let assignment = state
         .services()
         .queue()
@@ -484,27 +314,25 @@ pub(crate) async fn clear_upcoming(
 }
 
 #[cfg_attr(feature = "docs", utoipa::path(get, path = "/api/playback", tag = "playback",
-    responses((status = OK, body = PlaybackResponse), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))))]
+    responses((status = OK, body = PlaybackAssignment), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))))]
 pub(crate) async fn get_playback(
     State(state): State<AppState>,
-) -> Result<Json<PlaybackResponse>, ApiError> {
+) -> Result<Json<PlaybackAssignment>, ApiError> {
     let assignment = state.services().queue().playback().await?;
-    Ok(Json(
-        PlaybackResponse::from_assignment(&state, assignment).await?,
-    ))
+    Ok(Json(wire_assignment(&state, assignment).await?))
 }
 
 #[cfg_attr(feature = "docs", utoipa::path(post, path = "/api/playback/commands", tag = "playback",
-    request_body = CommandRequest, responses((status = OK, body = PlaybackResponse),
+    request_body = PlaybackCommand, responses((status = OK, body = PlaybackAssignment),
     (status = BAD_REQUEST, body = crate::error::ApiErrorBody), (status = NOT_FOUND, body = crate::error::ApiErrorBody), (status = UNPROCESSABLE_ENTITY), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))))]
 pub(crate) async fn command(
     State(state): State<AppState>,
-    Json(request): Json<CommandRequest>,
-) -> Result<Json<PlaybackResponse>, ApiError> {
+    Json(request): Json<PlaybackCommand>,
+) -> Result<Json<PlaybackAssignment>, ApiError> {
     let assignment = state
         .services()
         .queue()
-        .command(request.into())
+        .command(service_command(&request))
         .await
         .map_err(queue_error)?;
     committed_response(&state, assignment).await
@@ -512,14 +340,12 @@ pub(crate) async fn command(
 
 #[cfg_attr(feature = "docs", utoipa::path(get, path = "/api/playback/events", tag = "playback",
     description = "Immediately returns the current assignment, then committed revisions as NDJSON. Blank-line heartbeats every 15 seconds. Reconnect to synchronize after the client one-hour stream timeout.",
-    responses((status = OK, body = PlaybackResponse, content_type = "application/x-ndjson"),
+    responses((status = OK, body = PlaybackAssignment, content_type = "application/x-ndjson"),
     (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))))]
 pub(crate) async fn events(State(state): State<AppState>) -> Result<Response, ApiError> {
     // Subscribe before reading: a commit during initial metadata probing is still observed.
     let changes = state.subscribe_playback();
-    let initial =
-        PlaybackResponse::from_assignment(&state, state.services().queue().playback().await?)
-            .await?;
+    let initial = wire_assignment(&state, state.services().queue().playback().await?).await?;
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.tick().await;
     let last_revision = initial.revision;
@@ -560,14 +386,13 @@ pub(crate) async fn events(State(state): State<AppState>) -> Result<Response, Ap
                     if assignment.revision > last_revision {
                         state.publish_playback(assignment.revision);
                         last_revision = assignment.revision;
-                        let response =
-                            match PlaybackResponse::from_assignment(&state, assignment).await {
-                                Ok(response) => response,
-                                Err(error) => {
-                                    eprintln!("Playback stream failed: {error:?}");
-                                    return None;
-                                }
-                            };
+                        let response = match wire_assignment(&state, assignment).await {
+                            Ok(response) => response,
+                            Err(error) => {
+                                eprintln!("Playback stream failed: {error:?}");
+                                return None;
+                            }
+                        };
                         return Some((
                             super::ndjson_line(&response),
                             (state, changes, heartbeat, None, last_revision),

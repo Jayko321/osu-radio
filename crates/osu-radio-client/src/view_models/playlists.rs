@@ -112,7 +112,11 @@ impl PlaylistsState {
     }
     pub fn tracks(&self) -> Vec<Track> {
         self.active.as_ref().map_or_else(Vec::new, |playlist| {
-            playlist.items.iter().map(PlaylistItem::track).collect()
+            playlist
+                .items
+                .iter()
+                .map(Track::from_playlist_item)
+                .collect()
         })
     }
     pub(crate) fn open_editor(&mut self, id: Option<i32>, name: String) {
@@ -161,41 +165,41 @@ impl PlaylistsState {
         }
     }
 }
-impl PlaylistItem {
+impl Track {
     #[must_use]
-    pub fn track(&self) -> Track {
-        let mut track = Track::from(crate::models::LibraryTrack {
-            audio_source_id: self.audio_source_id.unwrap_or(-1),
-            last_played_at_ms: self.last_played_at_ms,
-            volume_percent: self.volume_percent,
-            mods: self.mods,
-            title: self.title.clone(),
-            title_unicode: self.title_unicode.clone(),
-            artist: self.artist.clone(),
-            artist_unicode: self.artist_unicode.clone(),
-            cover_beatmap_id: self.cover_beatmap_id,
-            difficulties: self
+    pub fn from_playlist_item(item: &PlaylistItem) -> Self {
+        let mut track = Self::from(crate::models::LibraryTrack {
+            audio_source_id: item.audio_source_id.unwrap_or(-1),
+            last_played_at_ms: item.last_played_at_ms,
+            volume_percent: item.volume_percent,
+            mods: item.mods,
+            title: item.title.clone(),
+            title_unicode: item.title_unicode.clone(),
+            artist: item.artist.clone(),
+            artist_unicode: item.artist_unicode.clone(),
+            cover_beatmap_id: item.cover_beatmap_id,
+            difficulties: item
                 .beatmap_id
-                .zip(self.beatmap_set_id)
+                .zip(item.beatmap_set_id)
                 .map(|(beatmap_id, beatmap_set_id)| TrackDifficulty {
-                    osu_last_played_at_ms: self.osu_last_played_at_ms,
+                    osu_last_played_at_ms: item.osu_last_played_at_ms,
                     beatmap_id,
                     beatmap_set_id,
                     beatmap_set_online_id: None,
-                    difficulty_name: self.difficulty_name.clone(),
+                    difficulty_name: item.difficulty_name.clone(),
                     set_has_multiple_audio_sources: true,
                 })
                 .into_iter()
                 .collect(),
         });
-        let difficulty = self
+        let difficulty = item
             .difficulty_name
             .as_deref()
             .filter(|name| !name.trim().is_empty())
             .unwrap_or("Unknown difficulty");
         track.subtitle_suffix = format!(
             " | {difficulty}{}",
-            if self.audio_source_id.is_none() {
+            if item.audio_source_id.is_none() {
                 " · Unavailable"
             } else {
                 ""
@@ -953,7 +957,11 @@ impl PlaylistsViewModel {
         input: &PlaylistInput<'_>,
         work: &mut Workflow<'_>,
     ) {
-        let mut tracks: Vec<_> = playlist.items.iter().map(PlaylistItem::track).collect();
+        let mut tracks: Vec<_> = playlist
+            .items
+            .iter()
+            .map(Track::from_playlist_item)
+            .collect();
         input.prepare_tracks(&mut tracks, work);
         for (item, track) in playlist.items.iter_mut().zip(&tracks) {
             item.last_played_at_ms = track.last_played_at_ms;

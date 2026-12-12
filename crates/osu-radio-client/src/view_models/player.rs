@@ -175,7 +175,7 @@ impl PlayerViewModel {
             },
             volume,
             shuffle: assignment.is_some_and(|a| a.shuffle),
-            repeat: assignment.map_or(Repeat::Off, |a| a.repeat.into()),
+            repeat: assignment.map_or(Repeat::Off, |a| repeat_to_media(a.repeat)),
             capabilities: Capabilities {
                 play: ready && has_queue,
                 pause: ready
@@ -243,7 +243,7 @@ impl PlayerViewModel {
                 PlaybackCommand::SetShuffle { enabled }
             }
             Event::SetRepeat(repeat) if capabilities.set_modes => PlaybackCommand::SetRepeat {
-                mode: repeat.into(),
+                mode: repeat_from_media(repeat),
             },
             Event::Stop if capabilities.stop => PlaybackCommand::Stop,
             Event::Next if capabilities.next => PlaybackCommand::Next,
@@ -1025,4 +1025,20 @@ pub(crate) struct PlayerInput<'a> {
     pub(crate) media: &'a crate::controller::media::MediaScheduler,
     pub(crate) assignment_sender:
         &'a tokio::sync::mpsc::UnboundedSender<Result<PlaybackAssignment, String>>,
+}
+
+const fn repeat_to_media(mode: RepeatMode) -> osu_radio_media_controls::Repeat {
+    match mode {
+        RepeatMode::Off => osu_radio_media_controls::Repeat::Off,
+        RepeatMode::All => osu_radio_media_controls::Repeat::All,
+        RepeatMode::One => osu_radio_media_controls::Repeat::One,
+    }
+}
+
+const fn repeat_from_media(repeat: osu_radio_media_controls::Repeat) -> RepeatMode {
+    match repeat {
+        osu_radio_media_controls::Repeat::Off => RepeatMode::Off,
+        osu_radio_media_controls::Repeat::All => RepeatMode::All,
+        osu_radio_media_controls::Repeat::One => RepeatMode::One,
+    }
 }

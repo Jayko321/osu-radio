@@ -334,7 +334,7 @@ fn loading_playlist_publishes_retained_caption_and_old_wire_fields_default_to_no
         (None, None)
     );
     assert_eq!(
-        item.track().subtitle,
+        crate::Track::from_playlist_item(&item).subtitle,
         "Artist | Unknown difficulty · Unavailable"
     );
 }

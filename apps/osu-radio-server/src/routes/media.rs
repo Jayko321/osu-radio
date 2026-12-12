@@ -7,7 +7,7 @@ use axum::{
     http::header,
     response::{IntoResponse, Response},
 };
-use serde::Serialize;
+use radio_protocol::AudioDuration;
 use tokio::io::AsyncReadExt;
 use tokio_util::io::ReaderStream;
 
@@ -62,12 +62,6 @@ fn audio_file_error(error: std::io::Error) -> ApiError {
     }
 }
 
-#[derive(Serialize)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) struct DurationResponse {
-    duration_ms: Option<u64>,
-}
-
 #[cfg_attr(feature = "docs", utoipa::path(get, path = "/api/beatmaps/{id}/cover",
     params(("id" = i32, Path)), responses((status = OK, content_type = "application/octet-stream", body = Vec<u8>),
     (status = NOT_FOUND, body = crate::error::ApiErrorBody), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))))]
@@ -95,12 +89,12 @@ pub(crate) async fn cover(
 }
 
 #[cfg_attr(feature = "docs", utoipa::path(get, path = "/api/audio-sources/{id}/duration",
-    params(("id" = i32, Path)), responses((status = OK, body = DurationResponse),
+    params(("id" = i32, Path)), responses((status = OK, body = AudioDuration),
     (status = NOT_FOUND, body = crate::error::ApiErrorBody), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))))]
 pub(crate) async fn duration(
     State(state): State<AppState>,
     Id(id): Id<i32>,
-) -> Result<Json<DurationResponse>, ApiError> {
+) -> Result<Json<AudioDuration>, ApiError> {
     let audio = state
         .services()
         .audio_sources()
@@ -108,7 +102,7 @@ pub(crate) async fn duration(
         .await?
         .ok_or_else(|| ApiError::not_found("Audio source not found"))?;
     let duration_ms = radio_services::probe_source_duration(audio.s_type).await?;
-    Ok(Json(DurationResponse { duration_ms }))
+    Ok(Json(AudioDuration { duration_ms }))
 }
 
 fn read_cover(path: &Path) -> Option<Vec<u8>> {

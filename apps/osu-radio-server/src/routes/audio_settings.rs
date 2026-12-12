@@ -4,40 +4,16 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use radio_services::{AudioSettings, AudioSettingsError};
-use serde::{Deserialize, Serialize};
+use radio_protocol::{AudioSettings, AudioSettingsPatch, VolumeRequest};
+use radio_services::AudioSettingsError;
 
-#[derive(Debug, Serialize)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) struct AudioSettingsResponse {
-    individual_volume_enabled: bool,
-    global_volume_percent: u8,
-}
-impl From<AudioSettings> for AudioSettingsResponse {
-    fn from(settings: AudioSettings) -> Self {
-        Self {
-            individual_volume_enabled: settings.individual_volume_enabled,
-            global_volume_percent: settings.global_volume_percent,
-        }
+const fn wire_audio_settings(settings: radio_services::AudioSettings) -> AudioSettings {
+    AudioSettings {
+        individual_volume_enabled: settings.individual_volume_enabled,
+        global_volume_percent: settings.global_volume_percent,
     }
 }
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) struct SettingsPatch {
-    #[serde(default, deserialize_with = "super::deserialize_present")]
-    individual_volume_enabled: Option<bool>,
-    #[serde(default, deserialize_with = "super::deserialize_present")]
-    #[cfg_attr(feature = "docs", schema(minimum = 0, maximum = 100))]
-    global_volume_percent: Option<i32>,
-}
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) struct VolumeRequest {
-    #[cfg_attr(feature = "docs", schema(minimum = 0, maximum = 100))]
-    volume_percent: i32,
-}
+
 fn percent(value: i32) -> Result<u8, ApiError> {
     u8::try_from(value)
         .ok()
@@ -54,18 +30,18 @@ fn settings_error(error: anyhow::Error) -> ApiError {
     }
 }
 #[cfg_attr(feature = "docs", utoipa::path(get, path = "/api/user-data/audio-settings", tag = "user-data",
-    responses((status = OK, body = AudioSettingsResponse), (status = INTERNAL_SERVER_ERROR))))]
-pub(crate) async fn get(
-    State(state): State<AppState>,
-) -> Result<Json<AudioSettingsResponse>, ApiError> {
-    Ok(Json(state.services().audio_settings().get().await?.into()))
+    responses((status = OK, body = AudioSettings), (status = INTERNAL_SERVER_ERROR))))]
+pub(crate) async fn get(State(state): State<AppState>) -> Result<Json<AudioSettings>, ApiError> {
+    Ok(Json(wire_audio_settings(
+        state.services().audio_settings().get().await?,
+    )))
 }
-#[cfg_attr(feature = "docs", utoipa::path(patch, path = "/api/user-data/audio-settings", tag = "user-data", request_body = SettingsPatch,
-    responses((status = OK, body = AudioSettingsResponse), (status = BAD_REQUEST), (status = INTERNAL_SERVER_ERROR))))]
+#[cfg_attr(feature = "docs", utoipa::path(patch, path = "/api/user-data/audio-settings", tag = "user-data", request_body = AudioSettingsPatch,
+    responses((status = OK, body = AudioSettings), (status = BAD_REQUEST), (status = INTERNAL_SERVER_ERROR))))]
 pub(crate) async fn patch(
     State(state): State<AppState>,
-    Json(body): Json<SettingsPatch>,
-) -> Result<Json<AudioSettingsResponse>, ApiError> {
+    Json(body): Json<AudioSettingsPatch>,
+) -> Result<Json<AudioSettings>, ApiError> {
     let settings = state
         .services()
         .audio_settings()
@@ -75,7 +51,7 @@ pub(crate) async fn patch(
         )
         .await
         .map_err(settings_error)?;
-    Ok(Json(settings.into()))
+    Ok(Json(wire_audio_settings(settings)))
 }
 #[cfg_attr(feature = "docs", utoipa::path(put, path = "/api/audio-sources/{id}/volume", tag = "user-data", params(("id" = i32, Path)), request_body = VolumeRequest,
     responses((status = NO_CONTENT), (status = BAD_REQUEST), (status = NOT_FOUND), (status = INTERNAL_SERVER_ERROR))))]

@@ -788,7 +788,7 @@ impl Controller {
             .assignment
             .as_ref()
             .map_or_else(Default::default, |a| {
-                self.settings.assignment_mods(a).into()
+                crate::playback::playback_parameters(self.settings.assignment_mods(a))
             })
     }
     pub(crate) fn assignment_volume(&self) -> f32 {

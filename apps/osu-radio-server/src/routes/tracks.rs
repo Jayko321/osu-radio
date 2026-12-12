@@ -1,9 +1,11 @@
+use super::audio_mods::wire_mods_profile;
 use crate::{error::ApiError, state::AppState};
 use axum::{
     Json,
     extract::{Query, State},
 };
-use serde::{Deserialize, Serialize};
+use radio_protocol::{LibraryTrack, TrackDifficulty};
+use serde::Deserialize;
 
 #[cfg(feature = "docs")]
 const SEARCH_QUERY_DESCRIPTION: &str = "Case-insensitive text search: words, artist/title/creator/author/mapper/diff/source/tag conditions with =, :, != or !:, quoted phrases and quoted exact values ending in !; bpm/star/stars/sr/length accept numeric comparisons; length accepts seconds, m:ss, h:mm:ss, ms/s/m/h. status accepts =, :, !=, !: and ranked/approved/qualified/loved/pending/wip/graveyard/locallymodified/none (comma means OR; negative excludes any matching difficulty); ranked/submitted/created and lastplayed accept =, !=, <, <=, >, >= and : aliases. Dates use UTC year, year-month or year-month-day with -, / or .; equality covers the period. played accepts true/false, yes/no, 1/0 with =, :, !=, !:. lastplayed compares age in s/m/h/d/w (default days), using latest imported osu! play date; unknown dates never match numeric comparisons. Conditions combine with AND; invalid fragments remain literal. A single positive free number also matches online set ID. Blank returns all.";
@@ -14,58 +16,29 @@ pub(crate) struct LibraryQuery {
     q: String,
 }
 
-#[derive(Debug, Serialize)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) struct TrackResponse {
-    pub audio_source_id: i32,
-    pub last_played_at_ms: Option<i64>,
-    pub volume_percent: Option<u8>,
-    #[cfg_attr(feature = "docs", schema(required = true))]
-    pub mods: Option<super::audio_mods::AudioModsProfile>,
-    pub title: Option<String>,
-    pub title_unicode: Option<String>,
-    pub artist: Option<String>,
-    pub artist_unicode: Option<String>,
-    pub cover_beatmap_id: Option<i32>,
-    pub difficulties: Vec<TrackDifficulty>,
-}
-
-#[derive(Debug, Serialize)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) struct TrackDifficulty {
-    pub osu_last_played_at_ms: Option<i64>,
-    pub beatmap_id: i32,
-    pub beatmap_set_id: i32,
-    pub beatmap_set_online_id: Option<i32>,
-    pub difficulty_name: Option<String>,
-    pub set_has_multiple_audio_sources: bool,
-}
-
-impl From<radio_services::LibraryTrack> for TrackResponse {
-    fn from(track: radio_services::LibraryTrack) -> Self {
-        Self {
-            audio_source_id: track.audio_source_id,
-            last_played_at_ms: track.last_played_at_ms,
-            volume_percent: track.volume_percent,
-            mods: track.mods.map(Into::into),
-            title: track.title,
-            title_unicode: track.title_unicode,
-            artist: track.artist,
-            artist_unicode: track.artist_unicode,
-            cover_beatmap_id: track.cover_beatmap_id,
-            difficulties: track
-                .difficulties
-                .into_iter()
-                .map(|map| TrackDifficulty {
-                    osu_last_played_at_ms: map.osu_last_played_at_ms,
-                    beatmap_id: map.beatmap_id,
-                    beatmap_set_id: map.beatmap_set_id,
-                    beatmap_set_online_id: map.beatmap_set_online_id,
-                    difficulty_name: map.difficulty_name,
-                    set_has_multiple_audio_sources: map.set_has_multiple_audio_sources,
-                })
-                .collect(),
-        }
+pub(super) fn wire_track(track: radio_services::LibraryTrack) -> LibraryTrack {
+    LibraryTrack {
+        audio_source_id: track.audio_source_id,
+        last_played_at_ms: track.last_played_at_ms,
+        volume_percent: track.volume_percent,
+        mods: track.mods.map(wire_mods_profile),
+        title: track.title,
+        title_unicode: track.title_unicode,
+        artist: track.artist,
+        artist_unicode: track.artist_unicode,
+        cover_beatmap_id: track.cover_beatmap_id,
+        difficulties: track
+            .difficulties
+            .into_iter()
+            .map(|map| TrackDifficulty {
+                osu_last_played_at_ms: map.osu_last_played_at_ms,
+                beatmap_id: map.beatmap_id,
+                beatmap_set_id: map.beatmap_set_id,
+                beatmap_set_online_id: map.beatmap_set_online_id,
+                difficulty_name: map.difficulty_name,
+                set_has_multiple_audio_sources: map.set_has_multiple_audio_sources,
+            })
+            .collect(),
     }
 }
 
@@ -73,12 +46,12 @@ impl From<radio_services::LibraryTrack> for TrackResponse {
     get, path = "/api/tracks", tag = "tracks",
     description = "One row per global audio source, in library order, with every related difficulty. Metadata comes from the lowest beatmap ID; cover from the lowest ID with a stored reference.",
     params(("q" = Option<String>, Query, description = SEARCH_QUERY_DESCRIPTION)),
-    responses((status = OK, body = Vec<TrackResponse>), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))
+    responses((status = OK, body = Vec<LibraryTrack>), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))
 ))]
 pub(crate) async fn list_tracks(
     State(state): State<AppState>,
     Query(query): Query<LibraryQuery>,
-) -> Result<Json<Vec<TrackResponse>>, ApiError> {
+) -> Result<Json<Vec<LibraryTrack>>, ApiError> {
     Ok(Json(
         state
             .services()
@@ -86,7 +59,7 @@ pub(crate) async fn list_tracks(
             .search_tracks(&query.q)
             .await?
             .into_iter()
-            .map(TrackResponse::from)
+            .map(wire_track)
             .collect(),
     ))
 }
@@ -128,7 +101,7 @@ mod tests {
                 },
             ],
         };
-        let actual = serde_json::to_value(TrackResponse::from(populated)).unwrap();
+        let actual = serde_json::to_value(wire_track(populated)).unwrap();
         assert_eq!(
             actual,
             serde_json::json!({
@@ -157,7 +130,7 @@ mod tests {
             difficulties: Vec::new(),
         };
         assert_eq!(
-            serde_json::to_value(TrackResponse::from(empty)).unwrap(),
+            serde_json::to_value(wire_track(empty)).unwrap(),
             serde_json::json!({
                 "audio_source_id": 18, "last_played_at_ms": null, "volume_percent": null, "mods": null, "title": null, "title_unicode": null,
                 "artist": null, "artist_unicode": null, "cover_beatmap_id": null, "difficulties": []

@@ -299,16 +299,16 @@ async fn events_synchronize_committed_changes_ignore_stale_notifications_and_dro
     assert_eq!(state.playback_subscriber_count(), 1);
     let Json(appended) = append_items(
         State(state.clone()),
-        Json(AppendRequest {
+        Json(QueueAppendRequest {
             items: vec![
-                QueueItem::Audio {
+                QueueItemRef::Audio {
                     audio_source_id: id,
                 },
-                QueueItem::Audio {
+                QueueItemRef::Audio {
                     audio_source_id: id,
                 },
             ],
-            placement: Placement::End,
+            placement: QueuePlacement::End,
         }),
     )
     .await
@@ -322,7 +322,7 @@ async fn events_synchronize_committed_changes_ignore_stale_notifications_and_dro
     let update = assignment_frame(&mut body).await;
     assert_eq!(update["revision"], appended.revision);
     assert_eq!(update["playback_token"], appended.playback_token);
-    let Json(next) = command(State(state.clone()), Json(CommandRequest::Next))
+    let Json(next) = command(State(state.clone()), Json(PlaybackCommand::Next))
         .await
         .unwrap();
     let update = assignment_frame(&mut body).await;

@@ -114,7 +114,9 @@ impl ApiClient {
             &path,
             self.http
                 .put(self.url(&path))
-                .json(&serde_json::json!({"volume_percent": percent})),
+                .json(&crate::models::VolumeRequest {
+                    volume_percent: i32::from(percent),
+                }),
         )
         .await
     }
@@ -165,7 +167,10 @@ impl ApiClient {
             path,
             self.http
                 .post(self.url(path))
-                .json(&serde_json::json!({"items": items, "placement": placement})),
+                .json(&crate::models::QueueAppendRequest {
+                    items: items.to_vec(),
+                    placement,
+                }),
         )
         .await
     }
@@ -195,7 +200,7 @@ impl ApiClient {
             &path,
             self.http
                 .patch(self.url(&path))
-                .json(&serde_json::json!({"before_entry_id": before_entry_id})),
+                .json(&crate::models::QueueMoveRequest { before_entry_id }),
         )
         .await
     }
@@ -322,7 +327,9 @@ impl ApiClient {
             path,
             self.http
                 .post(self.url(path))
-                .json(&serde_json::json!({"name":name})),
+                .json(&crate::models::PlaylistNameRequest {
+                    name: name.to_owned(),
+                }),
         )
         .await
     }
@@ -336,7 +343,9 @@ impl ApiClient {
             &path,
             self.http
                 .patch(self.url(&path))
-                .json(&serde_json::json!({"name":name})),
+                .json(&crate::models::PlaylistNameRequest {
+                    name: name.to_owned(),
+                }),
         )
         .await
     }
@@ -387,7 +396,9 @@ impl ApiClient {
             &path,
             self.http
                 .post(self.url(&path))
-                .json(&serde_json::json!({"beatmap_ids":beatmap_ids})),
+                .json(&crate::models::PlaylistItemsRequest {
+                    beatmap_ids: beatmap_ids.to_vec(),
+                }),
         )
         .await
     }
@@ -405,7 +416,7 @@ impl ApiClient {
             &path,
             self.http
                 .post(self.url(&path))
-                .json(&serde_json::json!({"start_item_id":start_item_id})),
+                .json(&crate::models::PlaylistPlayRequest { start_item_id }),
         )
         .await
     }

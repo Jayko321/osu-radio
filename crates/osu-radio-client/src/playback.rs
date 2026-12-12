@@ -223,12 +223,10 @@ impl Engine for Player {
     }
 }
 
-impl From<crate::models::AudioModsProfile> for PlaybackParameters {
-    fn from(profile: crate::models::AudioModsProfile) -> Self {
-        Self {
-            speed: f32::from(profile.speed_percent) / 100.0,
-            adjust_pitch: profile.adjust_pitch,
-        }
+pub(crate) fn playback_parameters(profile: crate::models::AudioModsProfile) -> PlaybackParameters {
+    PlaybackParameters {
+        speed: f32::from(profile.speed_percent) / 100.0,
+        adjust_pitch: profile.adjust_pitch,
     }
 }
 
