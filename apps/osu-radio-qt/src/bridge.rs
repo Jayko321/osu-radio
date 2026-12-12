@@ -1,10 +1,10 @@
 //! Qt-only projection of the shared, memory-only component gallery.
-use crate::qt_view_models::{parse_entry_id, queue_move};
+use crate::qt_view_models::{audio_mods_mode_str, repeat_mode_str};
 use crate::runtime::ffi as native;
 use cxx_qt::CxxQtType;
-use cxx_qt_lib::{QString, QVariant};
+use cxx_qt_lib::QString;
 use osu_radio_client::mock::{Action, MockState};
-use osu_radio_client::models::{AudioModsMode, QueueItemRef, QueuePlacement, RepeatMode};
+use osu_radio_client::models::{QueueEntryId, QueueItemRef, QueuePlacement};
 use osu_radio_client::view_models::{PlaylistAction, QueueAction};
 use osu_radio_client::{ModsAction, ModsEdit, ModsEditTarget};
 use serde_json::json;
@@ -59,11 +59,7 @@ fn snapshot(state: &MockState) -> QString {
         },
         "modes": {
             "shuffle": state.queue.shuffle,
-            "repeat": match state.queue.repeat {
-                RepeatMode::Off => "off",
-                RepeatMode::All => "all",
-                RepeatMode::One => "one",
-            },
+            "repeat": repeat_mode_str(state.queue.repeat),
         },
         "gallery": state.gallery,
         "tracks": state.tracks,
@@ -110,11 +106,7 @@ fn mods_snapshot(state: &MockState) -> serde_json::Value {
     json!({
         "individual": mods.settings.individual_mods_enabled,
         "available": mods.target.is_some(),
-        "mode": match mods.selected_profile.mode {
-            AudioModsMode::None => "none",
-            AudioModsMode::Dt => "dt",
-            AudioModsMode::Ht => "ht",
-        },
+        "mode": audio_mods_mode_str(mods.selected_profile.mode),
         "speed_percent": mods.selected_profile.speed_percent,
         "adjust_pitch": mods.selected_profile.adjust_pitch,
     })
@@ -177,16 +169,19 @@ fn queue_insert(value: &str) -> Option<QueueAction> {
 fn action_from_qml(action: &str, value: String) -> Option<Action> {
     Some(match action {
         "queueInsert" => Action::Queue(queue_insert(&value)?),
-        "queuePlay" => Action::Queue(QueueAction::Play(parse_entry_id(&QString::from(value))?)),
-        "queueRemove" => Action::Queue(QueueAction::Remove(parse_entry_id(&QString::from(value))?)),
+        "queuePlay" => Action::Queue(QueueAction::Play(QueueEntryId::try_from(value).ok()?)),
+        "queueRemove" => Action::Queue(QueueAction::Remove(QueueEntryId::try_from(value).ok()?)),
         "queueMove" => {
             let body: serde_json::Value = serde_json::from_str(&value).ok()?;
-            let id = QString::from(body.get("id")?.as_str()?);
-            let before = match body.get("before_entry_id")? {
-                serde_json::Value::Null => QVariant::default(),
-                value => QVariant::from(&QString::from(value.as_str()?)),
+            let id = QueueEntryId::try_from(body.get("id")?.as_str()?.to_owned()).ok()?;
+            let before_entry_id = match body.get("before_entry_id")? {
+                serde_json::Value::Null => None,
+                value => Some(QueueEntryId::try_from(value.as_str()?.to_owned()).ok()?),
             };
-            Action::Queue(queue_move(&id, &before)?)
+            Action::Queue(QueueAction::Move {
+                id,
+                before_entry_id,
+            })
         }
         "queueClearUpcoming" => Action::Queue(QueueAction::ClearUpcoming),
         "queueClearAll" => Action::Queue(QueueAction::ClearAll),

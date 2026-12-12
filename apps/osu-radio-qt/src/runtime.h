@@ -190,8 +190,11 @@ inline QByteArray trayIconRgba(int size) {
         .convertToFormat(QImage::Format_RGBA8888);
     return QByteArray(reinterpret_cast<const char *>(image.constBits()), static_cast<qsizetype>(image.sizeInBytes()));
 }
+inline QQuickWindow *rootWindow(QQmlApplicationEngine &engine) {
+    return engine.rootObjects().isEmpty() ? nullptr : qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+}
 inline std::unique_ptr<LiveWindowMedia> connectLiveWindow(QQmlApplicationEngine &engine) {
-    auto *window = engine.rootObjects().isEmpty() ? nullptr : qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+    auto *window = rootWindow(engine);
     if (!window) return {};
     trayWindow = window;
     {
@@ -220,33 +223,31 @@ inline bool loadLocalPreferences(bool &titles, bool &artists, bool &discord, boo
     closeToTray = true;
     return false;
 }
-inline QString saveTrackNamePreference(bool title, bool enabled) {
+inline QString saveLocalPreference(const QString &key, bool enabled, const QString &error) {
     QSettings settings(QSettings::NativeFormat, QSettings::UserScope,
         QStringLiteral("osu-radio"), QStringLiteral("osu-radio-qt"));
     settings.setFallbacksEnabled(false);
-    settings.setValue(title ? QStringLiteral("display/use_unicode_titles")
-                           : QStringLiteral("display/use_unicode_artists"), enabled);
+    settings.setValue(key, enabled);
     settings.sync();
-    return settings.status() == QSettings::NoError ? QString()
-        : QStringLiteral("Could not save track name preferences. Your choice applies for this session.");
+    return settings.status() == QSettings::NoError ? QString() : error;
+}
+inline QString saveTrackNamePreference(bool title, bool enabled) {
+    return saveLocalPreference(
+        title ? QStringLiteral("display/use_unicode_titles") : QStringLiteral("display/use_unicode_artists"),
+        enabled,
+        QStringLiteral("Could not save track name preferences. Your choice applies for this session."));
 }
 inline QString saveDiscordRichPresence(bool enabled) {
-    QSettings settings(QSettings::NativeFormat, QSettings::UserScope,
-        QStringLiteral("osu-radio"), QStringLiteral("osu-radio-qt"));
-    settings.setFallbacksEnabled(false);
-    settings.setValue(QStringLiteral("integrations/discord_rich_presence"), enabled);
-    settings.sync();
-    return settings.status() == QSettings::NoError ? QString()
-        : QStringLiteral("Could not save Discord preference. Your choice applies for this session.");
+    return saveLocalPreference(
+        QStringLiteral("integrations/discord_rich_presence"),
+        enabled,
+        QStringLiteral("Could not save Discord preference. Your choice applies for this session."));
 }
 inline QString saveCloseToTray(bool enabled) {
-    QSettings settings(QSettings::NativeFormat, QSettings::UserScope,
-        QStringLiteral("osu-radio"), QStringLiteral("osu-radio-qt"));
-    settings.setFallbacksEnabled(false);
-    settings.setValue(QStringLiteral("window/close_to_tray"), enabled);
-    settings.sync();
-    return settings.status() == QSettings::NoError ? QString()
-        : QStringLiteral("Could not save the tray preference. Your choice applies for this session.");
+    return saveLocalPreference(
+        QStringLiteral("window/close_to_tray"),
+        enabled,
+        QStringLiteral("Could not save the tray preference. Your choice applies for this session."));
 }
 inline void configureMemory() {
 #ifdef __GLIBC__
@@ -269,7 +270,7 @@ inline void configureEngine(QQmlApplicationEngine &engine, bool smoke) {
     });
 }
 inline void configureProbe(QQmlApplicationEngine &engine, bool gallery) {
-    auto *window = engine.rootObjects().isEmpty() ? nullptr : qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+    auto *window = rootWindow(engine);
     if (!window) qFatal("Qt probe has no window");
     const auto screenName = qEnvironmentVariable("OSU_RADIO_QT_PROBE_SCREEN");
     if (!screenName.isEmpty()) {
@@ -321,8 +322,7 @@ inline void configureProbe(QQmlApplicationEngine &engine, bool gallery) {
     engine.setInitialProperties({});
     engine.rootContext()->setContextProperty(QStringLiteral("probeCoverPath"), qEnvironmentVariable("OSU_RADIO_QT_PROBE_COVER"));
     engine.rootContext()->setContextProperty(QStringLiteral("probeScreenshotPath"), qEnvironmentVariable("OSU_RADIO_QT_PROBE_SCREENSHOT"));
-    engine.rootContext()->setContextProperty(QStringLiteral("probeWindow"),
-        engine.rootObjects().isEmpty() ? nullptr : engine.rootObjects().first());
+    engine.rootContext()->setContextProperty(QStringLiteral("probeWindow"), window);
     engine.rootContext()->setContextProperty(QStringLiteral("probeGallery"), gallery);
     engine.rootContext()->setContextProperty(QStringLiteral("probeCase"), qEnvironmentVariable("OSU_RADIO_QT_PROBE_CASE", "fixture"));
 }
