@@ -6,7 +6,6 @@ import "components"
 Rectangle {
     id: bar
     required property var window
-    property bool gallery: false
     property int selectedTab: 0
     property bool queueEnabled: false
     property bool queueVisible: false
@@ -56,7 +55,7 @@ Rectangle {
             height: 34
             background: Item {}
             objectName: "songsTabButton"
-            text: bar.gallery ? "Components" : "Songs"
+            text: "Songs"
             iconName: "music"
             variant: bar.selectedTab === 0 ? "light" : "link"
             foreground: bar.selectedTab === 0 ? Theme.background : Theme.text
@@ -88,7 +87,6 @@ Rectangle {
             iconName: "settings-4-line"
             variant: bar.selectedTab === 2 ? "light" : "link"
             foreground: bar.selectedTab === 2 ? Theme.background : Theme.text
-            enabled: !bar.gallery
             onClicked: bar.tabSelected(2)
             font.pixelSize: 16
             font.weight: Font.Bold
@@ -104,7 +102,6 @@ Rectangle {
             objectName: "queueButton"
             width: 46
             height: bar.height
-            visible: !bar.gallery
             enabled: bar.queueEnabled
             iconName: "list-music"
             foreground: bar.queueVisible ? Theme.accent : Theme.text

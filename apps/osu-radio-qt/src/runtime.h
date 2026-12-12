@@ -36,11 +36,14 @@ class LiveWindowMedia final : public QObject {
     QPointer<QQuickWindow> window;
     QTimer poll;
     bool closing = false;
+#ifdef OSU_RADIO_QT_SMOKE_PROBES
     bool probe = false;
     bool observedDetach = false;
     int waitingTicks = 0;
+#endif
 #ifdef Q_OS_WIN
     HWND hwnd = nullptr;
+#ifdef OSU_RADIO_QT_SMOKE_PROBES
     bool smtcEnabled() const {
         using Controls = winrt::Windows::Media::SystemMediaTransportControls;
         auto factory = winrt::get_activation_factory<Controls, ISystemMediaTransportControlsInterop>();
@@ -49,6 +52,8 @@ class LiveWindowMedia final : public QObject {
         return controls.IsEnabled();
     }
 #endif
+#endif
+#ifdef OSU_RADIO_QT_SMOKE_PROBES
     void checkAlive() const {
         if (!window || !window->handle()) qFatal("System media Qt window destroyed before detach");
 #ifdef Q_OS_WIN
@@ -65,19 +70,24 @@ class LiveWindowMedia final : public QObject {
         qInfo() << "System media Qt detach acknowledged; window alive; waiting ticks:" << waitingTicks;
         observedDetach = true;
     }
+#endif
     void waitForDetach() {
         begin_window_media_detach();
         QEventLoop cleanup;
         QTimer progress;
         progress.setInterval(5);
         QObject::connect(&progress, &QTimer::timeout, &cleanup, [&]() {
+#ifdef OSU_RADIO_QT_SMOKE_PROBES
             if (probe) { checkAlive(); ++waitingTicks; }
+#endif
             if (window_media_detached()) cleanup.quit();
         });
         progress.start();
         // Continue processing Qt work while Rust awaits native cleanup.
         while (!window_media_detached()) cleanup.exec(QEventLoop::ExcludeUserInputEvents);
+#ifdef OSU_RADIO_QT_SMOKE_PROBES
         acknowledged();
+#endif
     }
 protected:
     bool eventFilter(QObject *object, QEvent *event) override {
@@ -97,9 +107,11 @@ protected:
     }
 public:
     explicit LiveWindowMedia(QQuickWindow *root) : window(root) {
+#ifdef OSU_RADIO_QT_SMOKE_PROBES
         const auto testCase = qEnvironmentVariable("OSU_RADIO_QT_PROBE_CASE");
         const bool smoke = qEnvironmentVariableIsSet("OSU_RADIO_QT_SMOKE_TEST");
         probe = smoke && testCase.startsWith(QStringLiteral("system-media"));
+#endif
         // winId creates the platform window even when a smoke root starts hidden.
         root->create();
         std::intptr_t native = 0;
@@ -108,24 +120,33 @@ public:
             hwnd = reinterpret_cast<HWND>(root->winId());
             native = reinterpret_cast<std::intptr_t>(hwnd);
         }
+#ifdef OSU_RADIO_QT_SMOKE_PROBES
         if (probe && !hwnd) qFatal("Native SMTC probe requires the windows platform plugin");
+#endif
         if (hwnd) attach_window_media(native);
 #else
         attach_window_media(native);
 #endif
+#ifdef OSU_RADIO_QT_SMOKE_PROBES
         if (smoke) qInfo() << "System media Qt attach:" << QGuiApplication::platformName() << native;
+#endif
         root->installEventFilter(this);
         poll.setInterval(5);
         QObject::connect(&poll, &QTimer::timeout, this, [this]() {
+#ifdef OSU_RADIO_QT_SMOKE_PROBES
             if (probe) { checkAlive(); ++waitingTicks; }
+#endif
             if (closing && window_media_detached()) {
                 poll.stop();
+#ifdef OSU_RADIO_QT_SMOKE_PROBES
                 acknowledged();
+#endif
                 // close() does nothing on a window hidden to the tray; the second quit passes the filter.
                 if (window && window->isVisible()) window->close();
                 else QCoreApplication::quit();
             }
         });
+#ifdef OSU_RADIO_QT_SMOKE_PROBES
         if (probe) {
 #ifdef Q_OS_WIN
             QObject::connect(root, &QObject::destroyed, QCoreApplication::instance(), [handle = hwnd]() {
@@ -152,6 +173,7 @@ public:
             });
             ready->start();
         }
+#endif
     }
     ~LiveWindowMedia() override {
         stop_tray();
@@ -255,21 +277,24 @@ inline void configureMemory() {
     mallopt(M_MMAP_THRESHOLD, 128 * 1024);
 #endif
 }
-inline void configureEngine(QQmlApplicationEngine &engine, bool smoke) {
+inline void configureEngine(QQmlApplicationEngine &engine) {
     // Dialog internals import unqualified Controls; match the app's Basic controls.
     QQuickStyle::setStyle(QStringLiteral("Basic"));
     auto *styleHints = QGuiApplication::styleHints();
     styleHints->setWheelScrollLines(styleHints->wheelScrollLines() * 2);
     engine.addImageProvider(QStringLiteral("artwork"), new ArtworkProvider());
     QObject::connect(&engine, &QQmlEngine::quit, QCoreApplication::instance(), &QCoreApplication::quit);
+}
+#ifdef OSU_RADIO_QT_SMOKE_PROBES
+inline void configureSmokeEngine(QQmlApplicationEngine &engine) {
     // Keep test windows hidden until the requested screen and geometry are set.
-    if (smoke) engine.setInitialProperties({{QStringLiteral("visible"), false}});
-    if (smoke) QTimer::singleShot(12000, &engine, []() {
+    engine.setInitialProperties({{QStringLiteral("visible"), false}});
+    QTimer::singleShot(12000, &engine, []() {
         qCritical("Qt smoke probe watchdog expired");
         QCoreApplication::exit(1);
     });
 }
-inline void configureProbe(QQmlApplicationEngine &engine, bool gallery) {
+inline void configureProbe(QQmlApplicationEngine &engine) {
     auto *window = rootWindow(engine);
     if (!window) qFatal("Qt probe has no window");
     const auto screenName = qEnvironmentVariable("OSU_RADIO_QT_PROBE_SCREEN");
@@ -323,6 +348,6 @@ inline void configureProbe(QQmlApplicationEngine &engine, bool gallery) {
     engine.rootContext()->setContextProperty(QStringLiteral("probeCoverPath"), qEnvironmentVariable("OSU_RADIO_QT_PROBE_COVER"));
     engine.rootContext()->setContextProperty(QStringLiteral("probeScreenshotPath"), qEnvironmentVariable("OSU_RADIO_QT_PROBE_SCREENSHOT"));
     engine.rootContext()->setContextProperty(QStringLiteral("probeWindow"), window);
-    engine.rootContext()->setContextProperty(QStringLiteral("probeGallery"), gallery);
     engine.rootContext()->setContextProperty(QStringLiteral("probeCase"), qEnvironmentVariable("OSU_RADIO_QT_PROBE_CASE", "fixture"));
 }
+#endif

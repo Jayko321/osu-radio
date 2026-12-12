@@ -46,6 +46,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo:rerun-if-changed=src/view_models.h");
     println!("cargo:rerun-if-changed=src/artwork.h");
     println!("cargo:rerun-if-changed=src/native_tests.h");
+    println!("cargo:rerun-if-env-changed=CARGO_FEATURE_SMOKE_PROBES");
+    let smoke_probes = std::env::var_os("CARGO_FEATURE_SMOKE_PROBES").is_some();
     let qml = files_under(Path::new("qml"))?;
     let module = QmlModule::new("OsuRadio")
         .depend("QtQml")
@@ -58,17 +60,19 @@ fn main() -> Result<(), Box<dyn Error>> {
                     QmlFile::from(p).singleton(p.file_name().is_some_and(|n| n == "Theme.qml"))
                 }),
         );
-    let builder = CxxQtBuilder::new_qml_module(module)
+    let mut bridge_files = vec![
+        "src/runtime.rs",
+        "src/app_bridge.rs",
+        "src/qt_view_models.rs",
+    ];
+    if smoke_probes {
+        bridge_files.push("src/probe_ffi.rs");
+    }
+    let mut builder = CxxQtBuilder::new_qml_module(module)
         .qt_module("Quick")
         .qt_module("QuickControls2")
         .qt_module("Network")
-        .files([
-            "src/bridge.rs",
-            "src/runtime.rs",
-            "src/app_bridge.rs",
-            "src/qt_view_models.rs",
-        ])
-        .qrc_resources(["tests/AdapterProbe.qml", "tests/VisualProbe.qml"])
+        .files(bridge_files)
         .qrc_resources(
             QResources::new().resource(
                 QResource::new()
@@ -83,10 +87,16 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .files(qml.iter().filter(|p| p.extension().is_none())),
             ),
         );
-    // SAFETY: only adds our header directory; no ABI/compiler settings are changed.
+    if smoke_probes {
+        builder = builder.qrc_resources(["tests/AdapterProbe.qml", "tests/VisualProbe.qml"]);
+    }
+    // SAFETY: only adds our header directory and opt-in smoke-probe define; no ABI settings change.
     unsafe {
         builder.cc_builder(|cc| {
             cc.include(".");
+            if smoke_probes {
+                cc.define("OSU_RADIO_QT_SMOKE_PROBES", None);
+            }
         })
     }
     .build();

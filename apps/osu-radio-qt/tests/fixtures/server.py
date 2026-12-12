@@ -147,6 +147,11 @@ if case.startswith("queue-managed"):
     queue_ids = [str(i + 100000) for i in range(history_count)] + ["9007199254740993", "9223372036854775807", "9007199254740995", "9007199254740997", "9007199254740999"]
     queue_index = history_count
     queue_availability = {"9007199254740997": "checking", "9007199254740999": "unavailable"}
+if case == "controls-panels":
+    queue = [42, 7, 42, 103, None]
+    queue_ids = ["1", "2", "3", "4", "5"]
+    queue_index = 1
+    queue_availability = {"4": "checking", "5": "unavailable"}
 if case == "queue-insert":
     queue, queue_ids = [7, 103], ["1", "2"]
 playback_condition = threading.Condition()

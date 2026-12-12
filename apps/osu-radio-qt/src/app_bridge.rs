@@ -885,18 +885,23 @@ mod tests {
         use osu_radio_client::models::{QueueAvailability, QueueEntryId};
         let maximum = QueueEntryId::new(i64::MAX).unwrap();
         let large = QueueEntryId::new(9_007_199_254_740_993).unwrap();
-        let mut view = osu_radio_client::mock::MockState::default().queue.view;
-        Arc::make_mut(&mut view.entries).truncate(2);
-        let mut first = view.entries[0].clone();
-        first.id = large;
-        first.playlist_item_id = Some(88);
-        first.track = track(42, 52, "Duplicate");
+        let first = osu_radio_client::view_models::QueueRow {
+            id: large,
+            position: 0,
+            audio_source_id: Some(42),
+            playlist_item_id: Some(88),
+            availability: QueueAvailability::Available,
+            track: track(42, 52, "Duplicate"),
+        };
         let mut second = first.clone();
         second.id = maximum;
         second.position = 1;
-        view.entries = vec![first, second].into();
-        view.current_entry_id = None;
-        view.history_len = 1;
+        let mut view = osu_radio_client::view_models::QueueView {
+            entries: vec![first, second].into(),
+            current_entry_id: None,
+            history_len: 1,
+            ..Default::default()
+        };
         assert_eq!(
             crate::qt_view_models::queue_start_index(&view),
             1,

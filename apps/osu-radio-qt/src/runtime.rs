@@ -87,9 +87,7 @@ pub mod ffi {
         #[rust_name = "configure_memory"]
         fn configureMemory();
         #[rust_name = "configure_engine"]
-        fn configureEngine(engine: Pin<&mut QQmlApplicationEngine>, smoke: bool);
-        #[rust_name = "configure_probe"]
-        fn configureProbe(engine: Pin<&mut QQmlApplicationEngine>, gallery: bool);
+        fn configureEngine(engine: Pin<&mut QQmlApplicationEngine>);
         type LiveWindowMedia;
         #[rust_name = "connect_live_window"]
         #[must_use]
@@ -223,6 +221,7 @@ fn begin_window_media_detach() {
         if let Some(attach) = attach {
             let _ = attach.await;
         }
+        #[cfg(feature = "smoke-probes")]
         if std::env::var_os("OSU_RADIO_QT_SMOKE_TEST").is_some()
             && std::env::var("OSU_RADIO_QT_PROBE_CASE")
                 .is_ok_and(|case| case.starts_with("system-media"))

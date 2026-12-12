@@ -7,9 +7,6 @@ license.workspace = true
 [lints]
 workspace = true
 
-[features]
-mock = []
-
 [dependencies]
 discord-rich-presence = "1.1.0"
 osu-radio-media-controls = { path = "../osu-radio-media-controls" }

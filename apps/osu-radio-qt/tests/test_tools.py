@@ -290,15 +290,15 @@ class VisualAuditTests(unittest.TestCase):
                 runpy.run_path(str(APP / "scripts/visual-audit.py"), run_name="__main__")
         return result.exception.code
 
-    def test_default_matrix_is_isolated_and_includes_live_and_offline_gallery(self):
+    def test_default_matrix_is_isolated_and_runs_live_cases(self):
         self.assertEqual(self.run_script(), 0)
-        self.assertEqual(len(self.runs), 24)
+        self.assertEqual(len(self.runs), 12)
         rows = json.loads((self.output / "results.json").read_text())
-        self.assertEqual(len({row["case"] for row in rows}), 24)
+        self.assertEqual(len({row["case"] for row in rows}), 12)
         self.assertTrue(all(row["passed"] and row["exit_code"] == 0 for row in rows))
         for command, working, env, process in self.runs:
             self.assertEqual(command[0], str(APP.parents[1] / "target/debug/osu-radio-qt"))
-            self.assertIn(command[1:], ([], ["--component-gallery"]))
+            self.assertEqual(command[1:], [])
             self.assertEqual(env["QT_QPA_PLATFORM"], "offscreen")
             self.assertEqual(env["QT_QUICK_BACKEND"], "software")
             self.assertEqual(env["UNRELATED"], "retained")
@@ -320,7 +320,7 @@ class VisualAuditTests(unittest.TestCase):
 
     def test_desktop_screen_and_geometry_preserve_display_without_software_override(self):
         self.assertEqual(self.run_script("--platform", "xcb", "--screen", "Screen 2", "--sizes", "1440x952", "--scales", "1.5"), 0)
-        self.assertEqual(len(self.runs), 2)
+        self.assertEqual(len(self.runs), 1)
         for _, _, env, _ in self.runs:
             self.assertEqual(env["OSU_RADIO_QT_PROBE_SCREEN"], "Screen 2")
             self.assertEqual(env["OSU_RADIO_QT_PROBE_WIDTH"], "1440")

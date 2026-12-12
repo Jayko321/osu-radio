@@ -1562,7 +1562,7 @@ impl ffi::SettingsViewModel {
             return;
         }
         self.as_mut().rust_mut().local_preferences_loaded = true;
-        // The offline gallery has no live runtime and never touches local settings.
+        // Unit tests without a live runtime do not touch local settings.
         if RuntimeContext::current().is_none() {
             return;
         }
