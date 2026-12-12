@@ -1,6 +1,5 @@
 pub(crate) mod audio_mods;
 pub(crate) mod audio_settings;
-pub(crate) mod beatmap_sets;
 pub(crate) mod folder_selection;
 pub(crate) mod media;
 pub(crate) mod playback;
@@ -64,7 +63,6 @@ macro_rules! api_routes {
 }
 
 api_routes! {
-    "/api/beatmap-sets" => [get: beatmap_sets::list_beatmap_sets],
     "/api/tracks" => [get: tracks::list_tracks],
     "/api/beatmaps/{id}/cover" => [get: media::cover],
     "/api/audio-sources/{id}/duration" => [get: media::duration],
@@ -107,7 +105,6 @@ mod tests {
     use tower::ServiceExt;
 
     const API_ROUTES: &[(&str, &[&str])] = &[
-        ("/api/beatmap-sets", &["get"]),
         ("/api/tracks", &["get"]),
         ("/api/beatmaps/{id}/cover", &["get"]),
         ("/api/audio-sources/{id}/duration", &["get"]),
@@ -258,13 +255,7 @@ mod tests {
             .collect();
         assert_eq!(
             tags,
-            BTreeSet::from([
-                "tracks",
-                "playback",
-                "playlists",
-                "beatmap-sets",
-                "user-data"
-            ])
+            BTreeSet::from(["tracks", "playback", "playlists", "user-data"])
         );
         check_references(&document, &document);
     }

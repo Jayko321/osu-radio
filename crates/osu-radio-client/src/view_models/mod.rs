@@ -4,8 +4,6 @@ pub(crate) mod library;
 pub(crate) mod mods;
 pub(crate) mod player;
 pub(crate) mod playlists;
-#[cfg(test)]
-mod preferences;
 pub(crate) mod queue;
 pub(crate) mod settings;
 mod sorting;
@@ -21,9 +19,7 @@ pub use playlists::{
 pub use queue::{QueueAction, QueueRow, QueueView, QueueViewModel};
 pub use settings::{SettingsGroup, SettingsPreferences, SettingsViewModel};
 pub use sorting::TrackSort;
-pub use track::{
-    Track, TrackMetadata, TrackNamePreferences, library_tracks, selection_after_refresh,
-};
+pub use track::{Track, TrackMetadata, TrackNamePreferences, selection_after_refresh};
 pub use volume::AudioSettingsState;
 
 pub use mods::{AudioModsState, ModsAction, ModsEdit, ModsEditTarget};

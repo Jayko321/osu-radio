@@ -2,9 +2,7 @@ use std::{error::Error, fmt, io::Write};
 
 use reqwest::{Client, StatusCode};
 
-use crate::models::{
-    BeatmapSet, OsuFolder, OsuFolderChanges, RegisterOsuFolder, RegisteredFolder, UserData,
-};
+use crate::models::{OsuFolder, OsuFolderChanges, RegisterOsuFolder, RegisteredFolder, UserData};
 
 const LONG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
 const STREAM_EVENT_LIMIT: usize = 1024 * 1024;
@@ -309,10 +307,6 @@ impl ApiClient {
         .await
     }
 
-    pub async fn beatmap_sets(&self) -> Result<Vec<BeatmapSet>, ApiError> {
-        self.get("/api/beatmap-sets").await
-    }
-
     pub async fn playlists(&self) -> Result<Vec<crate::models::PlaylistSummary>, ApiError> {
         self.get("/api/playlists").await
     }
@@ -417,12 +411,6 @@ impl ApiClient {
     }
     async fn delete(&self, path: &str) -> Result<(), ApiError> {
         self.empty_response(path, self.http.delete(self.url(path)))
-            .await
-    }
-
-    pub async fn search_beatmap_sets(&self, query: &str) -> Result<Vec<BeatmapSet>, ApiError> {
-        let path = "/api/beatmap-sets";
-        self.json_response(path, self.http.get(self.url(path)).query(&[("q", query)]))
             .await
     }
 

@@ -1,4 +1,4 @@
-use std::{fs, net::SocketAddr, path::PathBuf, time::Duration};
+use std::{fs, path::PathBuf, time::Duration};
 
 use axum::{
     body::Body,
@@ -183,7 +183,6 @@ pub(crate) async fn openapi_document(state: AppState) -> Value {
 }
 
 pub(crate) struct TestServer {
-    pub(crate) address: SocketAddr,
     pub(crate) api: osu_radio_client::ApiClient,
     task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -199,7 +198,6 @@ impl TestServer {
                 .unwrap();
         });
         Self {
-            address,
             api,
             task: Some(task),
         }

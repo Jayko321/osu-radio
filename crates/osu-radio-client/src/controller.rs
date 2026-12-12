@@ -20,7 +20,7 @@ use crate::view_models::{
 pub(crate) use media::MediaJob;
 use media::MediaScheduler;
 #[cfg(test)]
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsRetry {

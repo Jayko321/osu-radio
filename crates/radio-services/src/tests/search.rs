@@ -1,10 +1,17 @@
 use super::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-fn paths(sets: &[crate::BeatmapSetWithAudio]) -> HashSet<String> {
+fn audio_paths(sets: &[crate::BeatmapSetWithAudio]) -> HashMap<i32, String> {
     sets.iter()
         .flat_map(|set| &set.audio_sources)
-        .map(|audio| audio.s_type.location().to_owned())
+        .map(|audio| (audio.id, audio.s_type.location().to_owned()))
+        .collect()
+}
+
+fn track_paths(tracks: &[crate::LibraryTrack], paths: &HashMap<i32, String>) -> HashSet<String> {
+    tracks
+        .iter()
+        .map(|track| paths.get(&track.audio_source_id).unwrap().clone())
         .collect()
 }
 
@@ -52,21 +59,19 @@ pub(super) async fn contracts(database: &TestDatabase, other: &TestDatabase) {
         .unwrap();
     let service = database.beatmap_sets();
     let all = service.all_with_audio_sources().await.unwrap();
+    let id_to_path = audio_paths(&all);
     assert!(
         all.iter()
             .any(|set| set.beatmap_set.installation_id == id && set.audio_sources.is_empty())
     );
-    for query in ["", "star", "roc HARD", "Other", "missing-last-word"] {
-        let legacy = service.search_with_audio_sources(query).await.unwrap();
-        assert_eq!(
-            service.search_tracks(query).await.unwrap(),
-            crate::beatmap_set::tracks::from_sets(legacy),
-            "{query}"
-        );
-    }
+    let all_tracks = crate::beatmap_set::tracks::from_sets(all);
 
     for query in ["", " \t\n\u{2003}"] {
-        assert_eq!(service.search_with_audio_sources(query).await.unwrap(), all);
+        assert_eq!(
+            service.search_tracks(query).await.unwrap(),
+            all_tracks,
+            "{query}"
+        );
     }
     for query in [
         "roc",
@@ -85,11 +90,18 @@ pub(super) async fn contracts(database: &TestDatabase, other: &TestDatabase) {
         "ος",
     ] {
         assert_eq!(
-            paths(&service.search_with_audio_sources(query).await.unwrap()),
+            track_paths(&service.search_tracks(query).await.unwrap(), &id_to_path),
             HashSet::from(["/search/shared.mp3".into(), "/search/other.mp3".into()]),
             "{query}"
         );
     }
+    let expected_shared = all_tracks
+        .iter()
+        .find(|track| {
+            id_to_path.get(&track.audio_source_id).map(String::as_str) == Some("/search/shared.mp3")
+        })
+        .cloned()
+        .unwrap();
     for query in [
         "star",
         "hard",
@@ -98,32 +110,18 @@ pub(super) async fn contracts(database: &TestDatabase, other: &TestDatabase) {
         "guest starlight",
         "hard звёз ёж roc",
     ] {
-        let found = service.search_with_audio_sources(query).await.unwrap();
+        let found = service.search_tracks(query).await.unwrap();
         assert_eq!(
-            paths(&found),
+            track_paths(&found, &id_to_path),
             HashSet::from(["/search/shared.mp3".into()]),
             "{query}"
         );
-        assert!(found[0].has_multiple_audio_sources);
-        assert_eq!(
-            found[0].beatmaps,
-            all[0]
-                .beatmaps
+        assert_eq!(found, vec![expected_shared.clone()], "{query}");
+        assert!(
+            found[0]
+                .difficulties
                 .iter()
-                .filter(|map| map.audio_source_id == Some(found[0].audio_sources[0].id))
-                .cloned()
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(found[1], all[1]); // Preserve metadata from other references.
-        assert_eq!(
-            found
-                .iter()
-                .map(|set| set.beatmap_set.id)
-                .collect::<Vec<_>>(),
-            all.iter()
-                .filter(|set| !set.audio_sources.is_empty())
-                .map(|set| set.beatmap_set.id)
-                .collect::<Vec<_>>()
+                .any(|map| map.set_has_multiple_audio_sources)
         );
     }
     for query in [
@@ -135,11 +133,7 @@ pub(super) async fn contracts(database: &TestDatabase, other: &TestDatabase) {
         "rock%",
     ] {
         assert!(
-            service
-                .search_with_audio_sources(query)
-                .await
-                .unwrap()
-                .is_empty(),
+            service.search_tracks(query).await.unwrap().is_empty(),
             "{query}"
         );
     }
@@ -232,19 +226,12 @@ pub(super) async fn contracts(database: &TestDatabase, other: &TestDatabase) {
         before
     );
     transaction.commit().await.unwrap();
-    assert!(
-        service
-            .search_with_audio_sources("rocket")
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let replaced_paths = audio_paths(&service.all_with_audio_sources().await.unwrap());
+    assert!(service.search_tracks("rocket").await.unwrap().is_empty());
     assert_eq!(
-        paths(
-            &service
-                .search_with_audio_sources("replacement")
-                .await
-                .unwrap()
+        track_paths(
+            &service.search_tracks("replacement").await.unwrap(),
+            &replaced_paths
         ),
         HashSet::from(["/search/new.mp3".into()])
     );
@@ -287,16 +274,11 @@ async fn large_search(database: &TestDatabase) {
         .into_iter()
         .filter(|set| set.beatmap_set.installation_id == id)
         .collect();
-    assert_eq!(expected[0].audio_sources.len(), 1002);
+    let expected_tracks = crate::beatmap_set::tracks::from_sets(expected);
+    assert_eq!(expected_tracks.len(), 1002);
     assert_eq!(
         database.beatmap_sets().search_tracks(&words).await.unwrap(),
-        crate::beatmap_set::tracks::from_sets(
-            database
-                .beatmap_sets()
-                .search_with_audio_sources(&words)
-                .await
-                .unwrap()
-        )
+        expected_tracks
     );
     assert_eq!(
         database.beatmap_sets().search_tracks(" ").await.unwrap(),
@@ -311,23 +293,15 @@ async fn large_search(database: &TestDatabase) {
     assert_eq!(
         database
             .beatmap_sets()
-            .search_with_audio_sources(&words)
+            .search_tracks(&format!("{words} UNIQUE-WORD-001"))
             .await
             .unwrap(),
-        expected
-    );
-    assert_eq!(
-        database
-            .beatmap_sets()
-            .search_with_audio_sources(&format!("{words} UNIQUE-WORD-001"))
-            .await
-            .unwrap(),
-        expected
+        expected_tracks
     );
     assert!(
         database
             .beatmap_sets()
-            .search_with_audio_sources(&format!("{words} missing-last-word"))
+            .search_tracks(&format!("{words} missing-last-word"))
             .await
             .unwrap()
             .is_empty()
@@ -355,12 +329,15 @@ async fn cross_chunk_set_order(database: &TestDatabase, id: i32, words: &str) {
         .replace_snapshot(id, &[early, later])
         .await
         .unwrap();
-    let legacy = database
+    let sets: Vec<_> = database
         .beatmap_sets()
-        .search_with_audio_sources(words)
+        .all_with_audio_sources()
         .await
-        .unwrap();
-    let expected_tracks = crate::beatmap_set::tracks::from_sets(legacy);
+        .unwrap()
+        .into_iter()
+        .filter(|set| set.beatmap_set.installation_id == id)
+        .collect();
+    let expected_tracks = crate::beatmap_set::tracks::from_sets(sets);
     assert_eq!(expected_tracks.len(), 1003);
     assert!(expected_tracks[0].audio_source_id > expected_tracks[1].audio_source_id);
     assert_eq!(
@@ -412,6 +389,7 @@ async fn text_search(database: &TestDatabase) {
         .await
         .unwrap();
     let service = database.beatmap_sets();
+    let id_to_path = audio_paths(&service.all_with_audio_sources().await.unwrap());
     for (query, expected) in [
         ("easy hard", vec!["/text/first.mp3", "/text/second.mp3"]),
         ("artist=xi", vec!["/text/first.mp3", "/text/second.mp3"]),
@@ -445,15 +423,10 @@ async fn text_search(database: &TestDatabase) {
         ("-12345", vec![]),
         ("12345 missing", vec![]),
     ] {
-        let sets = service.search_with_audio_sources(query).await.unwrap();
+        let tracks = service.search_tracks(query).await.unwrap();
         assert_eq!(
-            paths(&sets),
+            track_paths(&tracks, &id_to_path),
             expected.into_iter().map(str::to_owned).collect(),
-            "{query}"
-        );
-        assert_eq!(
-            service.search_tracks(query).await.unwrap(),
-            crate::beatmap_set::tracks::from_sets(sets),
             "{query}"
         );
     }
@@ -466,18 +439,17 @@ async fn text_search(database: &TestDatabase) {
         .replace_snapshot(id, &[phrase])
         .await
         .unwrap();
+    let phrase_paths = audio_paths(&service.all_with_audio_sources().await.unwrap());
     assert_eq!(
-        paths(
-            &service
-                .search_with_audio_sources("artist=\"xi\"")
-                .await
-                .unwrap()
+        track_paths(
+            &service.search_tracks("artist=\"xi\"").await.unwrap(),
+            &phrase_paths
         ),
         HashSet::from(["/text/phrase.mp3".into()])
     );
     assert!(
         service
-            .search_with_audio_sources("artist=\"xi\"!")
+            .search_tracks("artist=\"xi\"!")
             .await
             .unwrap()
             .is_empty()
@@ -551,6 +523,7 @@ async fn numeric_search(database: &TestDatabase) {
     }
     transaction.commit().await.unwrap();
     let service = database.beatmap_sets();
+    let id_to_path = audio_paths(&service.all_with_audio_sources().await.unwrap());
     for (query, expected) in [
         ("bpm=180", vec!["low", "high", "interior"]),
         ("23 bpm=180", vec!["low", "high", "interior"]),
@@ -599,20 +572,15 @@ async fn numeric_search(database: &TestDatabase) {
         ("bpm=oops", vec!["length=bad bpm=oops"]),
         ("length=bad-no-match", vec![]),
     ] {
-        let sets = service.search_with_audio_sources(query).await.unwrap();
+        let tracks = service.search_tracks(query).await.unwrap();
         let expected = expected
             .into_iter()
             .map(|name| format!("/numeric/{name}.mp3"))
             .collect();
-        assert_eq!(paths(&sets), expected, "{query}");
-        assert_eq!(
-            service.search_tracks(query).await.unwrap(),
-            crate::beatmap_set::tracks::from_sets(sets),
-            "{query}"
-        );
+        assert_eq!(track_paths(&tracks, &id_to_path), expected, "{query}");
     }
     let query = "title=low bpm=180 stars=5.99 length=61001ms";
-    let before = paths(&service.search_with_audio_sources(query).await.unwrap());
+    let before = track_paths(&service.search_tracks(query).await.unwrap(), &id_to_path);
     assert_eq!(before, HashSet::from(["/numeric/low.mp3".into()]));
     let enabled = database
         .audio_mods()
@@ -641,7 +609,7 @@ async fn numeric_search(database: &TestDatabase) {
         .await
         .unwrap();
     assert_eq!(
-        paths(&service.search_with_audio_sources(query).await.unwrap()),
+        track_paths(&service.search_tracks(query).await.unwrap(), &id_to_path),
         before
     );
     database

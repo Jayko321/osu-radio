@@ -15,8 +15,8 @@ pub use osu_radio_media_controls as media_controls;
 
 pub use api::{ApiClient, ApiError};
 pub use models::{
-    AudioSource, BeatmapSet, DiscoverFolders, DiscoveryDepth, FolderDiscoveryEvent, FolderMarker,
-    FolderMetadata, OsuFolder, OsuFolderChanges, RegisterOsuFolder, RegisteredFolder, UserData,
+    DiscoverFolders, DiscoveryDepth, FolderDiscoveryEvent, FolderMarker, FolderMetadata, OsuFolder,
+    OsuFolderChanges, RegisterOsuFolder, RegisteredFolder, UserData,
 };
 pub use server::{EmbeddedServer, ServerError, ServerOptions};
 pub use session::{Session, StartError};
@@ -91,7 +91,7 @@ mod tests {
     #[test]
     fn a_failed_result_becomes_a_message_a_ui_can_show() {
         let result: Result<u8, ApiError> = Err(ApiError::Status {
-            path: "/api/beatmap-sets".to_owned(),
+            path: "/api/tracks".to_owned(),
             status: reqwest::StatusCode::INTERNAL_SERVER_ERROR,
             message: "Something went wrong.".to_owned(),
         });
@@ -100,7 +100,7 @@ mod tests {
 
         assert_eq!(
             loading.error(),
-            Some("`/api/beatmap-sets` answered 500 Internal Server Error: Something went wrong.")
+            Some("`/api/tracks` answered 500 Internal Server Error: Something went wrong.")
         );
     }
 

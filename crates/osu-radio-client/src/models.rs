@@ -110,25 +110,6 @@ pub struct FolderMetadata {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct BeatmapSet {
-    #[serde(default)]
-    pub has_multiple_audio_sources: bool,
-    pub id: i32,
-    pub online_id: Option<i32>,
-    pub hash: Option<String>,
-    pub audio_sources: Vec<AudioSource>,
-    #[serde(default)]
-    pub beatmaps: Vec<BeatmapDetails>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct AudioSource {
-    pub id: i32,
-    pub kind: String,
-    pub location: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct UserData {
     pub id: i32,
     pub osu_folders: Vec<OsuFolder>,
@@ -511,11 +492,6 @@ mod tests {
     #[test]
     fn older_response_shapes_default_only_the_optional_extension_fields() {
         use serde_json::json;
-        let set: BeatmapSet =
-            serde_json::from_value(json!({"id": 2, "audio_sources": []})).unwrap();
-        assert!(!set.has_multiple_audio_sources);
-        assert!(set.beatmaps.is_empty());
-        assert_eq!((set.online_id, set.hash), (None, None));
         let summary: PlaylistSummary =
             serde_json::from_value(json!({"id": 5, "name": "曲"})).unwrap();
         assert_eq!(
@@ -541,21 +517,9 @@ mod tests {
             (None, None, None, None)
         );
         assert!(serde_json::from_value::<QueueState>(json!({"audio_source_ids": []})).is_err());
-        assert!(serde_json::from_value::<BeatmapSet>(json!({"id": 2})).is_err());
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-pub struct BeatmapDetails {
-    pub id: i32,
-    pub audio_source_id: Option<i32>,
-    pub difficulty_name: Option<String>,
-    pub title: Option<String>,
-    pub title_unicode: Option<String>,
-    pub artist: Option<String>,
-    pub artist_unicode: Option<String>,
-    pub has_cover: bool,
-}
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct AudioDuration {
     pub duration_ms: Option<u64>,

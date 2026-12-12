@@ -33,27 +33,6 @@ impl BeatmapSetService<'_> {
             .await
             .context("Failed to load beatmap sets with their audio sources")
     }
-    pub async fn search_with_audio_sources(&self, query: &str) -> Result<Vec<BeatmapSetWithAudio>> {
-        let transaction = self.database.begin_read().await?;
-        let sets = Self::search_in(&transaction, query).await?;
-        transaction.commit().await?;
-        Ok(sets)
-    }
-
-    async fn search_in(transaction: &Transaction, query: &str) -> Result<Vec<BeatmapSetWithAudio>> {
-        if query.split_whitespace().next().is_none() {
-            return transaction.beatmap_sets().all_with_audio_sources().await;
-        }
-        let ids = Self::matching_audio_ids(transaction, query).await?;
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let multiple_audio_sets = transaction.beatmap_sets().multiple_audio_set_ids().await?;
-        transaction
-            .beatmap_sets()
-            .for_audio_sources(&ids, &multiple_audio_sets)
-            .await
-    }
 
     async fn matching_audio_ids(transaction: &Transaction, query: &str) -> Result<Vec<i32>> {
         Self::matching_audio_ids_at(transaction, query, chrono::Utc::now().timestamp_millis()).await
