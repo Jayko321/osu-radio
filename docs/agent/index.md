@@ -34,10 +34,11 @@ Tokio runtime dependency. The helper is a separate .NET project.
 | `osu-radio-server` | [Startup](../../apps/osu-radio-server/src/main.rs), [routes](../../apps/osu-radio-server/src/routes/mod.rs) | Changing backend orchestration, HTTP translation or hosting. See the database and backend contracts. |
 | `radio-services` | [Shared handle and model services](../../crates/radio-services/src/lib.rs) | Persisted-model access and transactional workflows for server and CLI. |
 | `radio-db` | [Package boundary](../../crates/radio-db/Cargo.toml) | [Repositories, SQL and persistence constraints](database.md). |
+| `radio-protocol` | [Shared wire DTOs](../../crates/radio-protocol/src/lib.rs) | Changing HTTP request/response shapes shared by server and client (`serde` + optional `openapi`). |
 | `osu-radio-player` | [Local player](../../crates/osu-radio-player/src/lib.rs) | Local MP3, Ogg/Vorbis and WAV decoding/output, transport, seek, session volume and tempo/pitch processing; no source IDs or HTTP. |
-| `osu-radio-client` | [Public facade](../../crates/osu-radio-client/src/lib.rs), [session](../../crates/osu-radio-client/src/session.rs), [view models](../../crates/osu-radio-client/src/view_models/mod.rs) | Changing reusable frontend communication, supervision or toolkit-free UI data. |
+| `osu-radio-client` | [Public facade](../../crates/osu-radio-client/src/lib.rs), [session](../../crates/osu-radio-client/src/session.rs), [controller](../../crates/osu-radio-client/src/controller.rs), [view models](../../crates/osu-radio-client/src/view_models/mod.rs) | Changing reusable frontend communication, supervision or toolkit-free UI state. |
 | `osu-radio-media-controls` | [Contract](../../crates/osu-radio-media-controls/src/lib.rs), [lifecycle](../../crates/osu-radio-media-controls/src/lifecycle.rs), [MPRIS](../../crates/osu-radio-media-controls/src/linux/mod.rs), [SMTC](../../crates/osu-radio-media-controls/src/windows/mod.rs) | Translating local system media APIs and managing native resources; playback rules stay in the client. |
-| `osu-radio-qt` | [Rust launch/adapter](../../apps/osu-radio-qt/src/main.rs), [QML shell](../../apps/osu-radio-qt/qml/Main.qml) | Live Qt Songs/Playlists/Settings tabs and standalone component gallery; uses the client VMs and application coordinator. |
+| `osu-radio-qt` | [Rust launch/adapter](../../apps/osu-radio-qt/src/main.rs), [QML shell](../../apps/osu-radio-qt/qml/Main.qml) | Live Qt Songs/Playlists/Settings tabs; adapts `AppController` snapshots and commands. Smoke probes are opt-in via `--features smoke-probes`. |
 
 ## Architecture
 
@@ -46,9 +47,8 @@ arrows show intended future capabilities; they are not implemented paths.
 
 ```mermaid
 flowchart LR
-    Qt["Qt/QML panels and adapters"] --> Client["Toolkit-free client: five VMs and coordinator"]
-    Gallery["Standalone component galleries"] --> Mock["Memory-only demo state"]
-    Client -->|"HTTP; local child by default or existing server"| Server["Backend: routes and services"]
+    Qt["Qt/QML panels and adapters"] --> Client["Toolkit-free client: TrackCache, VMs and controller"]
+    Client -->|"HTTP via radio-protocol; local child by default or existing server"| Server["Backend: routes and services"]
     Server --> Services["radio-services: model services and transactions"]
     Services -->|"folder discovery"| Scanner["Scanner: discovery and source readers"]
     Services --> DB["radio-db: repositories and constraints"]
@@ -93,7 +93,7 @@ Tests and their limits are linked in the component guides.
 | Individual track volume | Implemented | Absolute source-keyed overrides, retained mode/global settings, pre-play assignment volume and Qt controls; see [frontend](frontend.md#individual-track-volume) and [database](database.md#audio-volume-settings). |
 | Adjustable speed and pitch (DT/HT/NC) | Implemented in source; acceptance pending | Source-keyed profiles, global/individual mode, pre-play parameters, live edits, speed-aware time and integrations; see [frontend](frontend.md#adjustable-speed-and-pitch), [database](database.md#audio-mods) and [backend](backend.md#audio-mods-http-contract). Linux automated checks only: listening, native F1/D/E, Windows build/runtime and real MPRIS/SMTC/Discord remain unverified. |
 | User playlists of individual difficulties and osu! collections | Implemented | [Storage and service](database.md#user-playlists), [HTTP](backend.md#database-backed-http-contracts), [Qt/client](frontend.md#user-playlists); stable source keys, unavailable entries, persisted custom covers and queue launch snapshots. Stable/lazer collections import with folders and refresh through the staged folder action. |
-| Qt Songs, Settings and component gallery | Connected client; offline gallery | [Qt frontend](frontend.md#qt-frontend); shared session/controller, playback, library/media and staged folder selection/import/removal. |
+| Qt Songs, Playlists and Settings | Connected client | [Qt frontend](frontend.md#qt-frontend); shared session/controller, playback, library/media and staged folder selection/import/removal. Smoke probes are opt-in (`smoke-probes`). |
 | Discord Rich Presence | Implemented; opt-in | Shared local-playback service, Qt persisted toggle/search, bounded IPC and reconnect; see [frontend](frontend.md#discord-rich-presence). Native Discord runtime acceptance remains separate. |
 | System media controls | Implemented; automatic in live Qt | [MPRIS/SMTC contracts](frontend.md#system-media-controls) and [verification limits](development.md#system-media-controls-verification). Windows HWND/Qt lifecycle probes passed; Linux runtime, physical audio, panel and media-key acceptance remain unverified. |
 | Local audio playback | Implemented in source | Explicit Play; deterministic engine/HTTP tests do not establish physical output or Windows behavior. |

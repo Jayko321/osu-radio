@@ -20,25 +20,27 @@ creates a future product requirement.
 
 | Owner in `osu-radio-client` | Responsibility | Reason and limit |
 | --- | --- | --- |
-| `LibraryViewModel` | Songs, search, sorting, loading and selected library track | Library results and selection survive playlist navigation independently. Selection alone never starts audio. |
+| `TrackCache` | Canonical per-audio-source track store (`duration`, `volume_percent`, `mods`, `last_played_at_ms`, `TrackNamePreferences`) | Library, Playlists, Queue and Player store IDs plus row-specific context and project snapshots from `TrackCache` on demand, avoiding cascading mutations across lists. |
+| `LibraryViewModel` | Songs IDs, search, sorting, loading and selected library track | Library results and selection survive playlist navigation independently. Selection alone never starts audio. |
 | `PlaylistsViewModel` | Playlist list/detail, query, selected item, editor and item operations | A concrete playlist item has its own identity even when several difficulties share audio. Rows carry item ID and track together. |
-| `SettingsViewModel` | Preferences, audio volume, audio mods (separate save lane), registered folders and staged add/refresh/remove workflow | State/rules are reusable and work before a server connects; storage and native pickers are separate adapters. |
+| `SettingsViewModel` | Preferences, audio volume, audio mods (separate save lane) and registered folders | State/rules are reusable and work before a server connects; storage and native pickers are separate adapters. |
+| `FolderSelectionViewModel` | Temporary staged discovery, preview counts and add/refresh/remove wizard state | Separated from long-lived `SettingsViewModel`; resets and cancels background scans/counts on close. |
 | `PlayerViewModel` | Selected-track presentation, playback state, control availability and Play/Pause/Resume rules | Selected, current and loading tracks remain distinguishable. Entry IDs/tokens identify launches; waiting gates local audio and recovered pause preserves independent selection. |
-| `QueueViewModel` | Full queue rows, history/current boundary, loading/operation errors and open-panel refresh | The client projects the queue; the server owns persisted queue order and assignments. |
+| `QueueViewModel` | Full queue rows, history/current boundary, loading/operation errors and open-panel refresh | The client projects the queue from `TrackCache`; the server owns persisted queue order and assignments. |
 
-The VMs and their domain support modules live in `src/view_models/`;
-`src/controller/` holds coordination and execution infrastructure.
-Each VM owns its data and handlers. Shared sorting and title/artist preferences
-are applied consistently through explicit inputs; they do not create a second
-owner of a list. Interactions use explicit inputs, results and coordinator calls.
-A file split alone does not establish ownership. Domain handlers must not remain
-scattered `impl Controller` implementations beside nominal VM structs.
+The canonical `TrackCache`, domain view models and their support modules live in
+`src/view_models/`; `src/controller/` holds direct modular `Controller`
+orchestration (`library.rs`, `playback.rs`, `playlists.rs`, `queue.rs`,
+`settings.rs`, `folders.rs`, `media.rs`, `system_media.rs`). Shared sorting and
+title/artist preferences apply consistently across projections through `TrackCache`
+and explicit controller inputs without duplicating list ownership.
 
 One `AppController`, one event loop and the public `spawn/send/shutdown` facade
-remain. The controller owns session lifecycle, background work, coordination and
-shutdown. It routes library and playlist updates separately. Position updates do
-not resend collections. Async work retains request epochs, revision/token checks,
-retry lanes, cancellation and acknowledged shutdown.
+remain, preserving the toolkit-free boundary (Qt adapts `AppController` snapshots
+and commands). The controller owns session lifecycle, background work,
+orchestration and shutdown. It routes library and playlist updates separately.
+Position updates do not resend collections. Async work retains request epochs,
+revision/token checks, retry lanes, cancellation and acknowledged shutdown.
 
 ## Approved media and playback boundaries
 
@@ -67,10 +69,11 @@ The [T10 report](../impl/queue-rework/T10.md) separates real-backend automated
 probes from native platform and physical-audio acceptance.
 
 The server owns persistence, source-file access, original audio serving and the
-permanent queue. The client owns temporary audio downloads and the local playback
+permanent queue. `crates/radio-protocol` owns the shared HTTP wire DTOs (`serde`
+plus optional `openapi` feature enabled via server `docs`), independent of
+database models. The client owns temporary audio downloads and the local playback
 worker. `osu-radio-player` accepts local files and owns synchronous decoding,
-seek, output, volume and tempo/pitch processing; it has no HTTP, database or GUI dependency. No server
-HTTP contract or schema change is part of this refactor.
+seek, output, volume and tempo/pitch processing; it has no HTTP, database or GUI dependency.
 
 The client session either owns a local child server (the default) or connects to an
 existing server selected by `OSU_RADIO_SERVER_URL` in Qt. The latter session never
@@ -114,7 +117,7 @@ The approved [system media plan](../impl/system-media-controls.md) adds
 `unstable` for connection shutdown) and `windows 0.62`. It owns local MPRIS/SMTC
 translation, latest-snapshot transport, ordered events, temporary encoded artwork
 and acknowledged native cleanup. It has no client, HTTP, database or Qt dependency.
-The existing client controller and five VMs retain all playback/volume/queue rules.
+The existing client controller and view models retain all playback/volume/queue rules.
 
 Snapshots describe the current assignment and matching worker, independently of
 selection. Seek events carry `LaunchKey { entry_id, playback_token }`; the client
@@ -128,7 +131,7 @@ Current-cover demand joins the existing four media pipelines, sharing HTTP bytes
 with Qt while preserving Qt's decode acknowledgement. Only current encoded bytes
 cross into the native crate; Qt decoding, cache and URLs remain GUI-owned. Live Qt
 attaches automatically after window creation and awaits detach before destruction
-on Close, event-loop exit and failed launch. The gallery never attaches. A fatal
+on Close, event-loop exit and failed launch. A fatal
 native error disables only this integration until restart, without retry; artwork
 failure is nonfatal. See [source contracts](frontend.md#system-media-controls) and
 [verification limits](development.md#system-media-controls-verification).
@@ -142,8 +145,8 @@ recorded as implemented in [frontend](frontend.md#adjustable-speed-and-pitch):
   and source-keyed individual profiles; volume contracts are unchanged. Individual
   absence is 1× and never inherits the global set. NC is DT with `adjust_pitch`,
   with no stored NC state.
-- `SettingsViewModel` owns mods state and its save lane; there is no sixth owner,
-  second event loop or new worker thread. One playback gate covers volume and mods.
+- `SettingsViewModel` owns mods state and its save lane; there is no second
+  event loop or new worker thread. One playback gate covers volume and mods.
 - The player owns processing (Rodio speed for pitch-following, Signalsmith Stretch
   for preserved pitch) and reports **source** coordinates; DT/HT/NC names stay out
   of the engine. The client alone converts to UI time and back and sends the
@@ -166,10 +169,11 @@ Existing playlist components and `QueuePanel` stay reusable. QML owns appearance
 geometry, keyboard focus, popups and local Settings filtering; playback command
 selection belongs to the shared client.
 
-The offline gallery keeps mock data and shared visual components. It starts no
-session, backend, discovery or audio device and performs no native preference
-storage. Vizia code/resources/workspace dependencies are removed; fixtures needed
-by the server remain under the server's ownership.
+The offline Qt gallery, client `mock` feature and Vizia code/resources/workspace
+dependencies have been removed; fixtures needed by the server remain under the
+server's ownership. Qt smoke probes (`OSU_RADIO_QT_SMOKE_TEST`,
+`OSU_RADIO_QT_PROBE_CASE`, `tests/launch_smoke.rs`) are gated behind the opt-in
+`smoke-probes` Cargo feature and are off by default in production builds.
 
 ## Temporary settings storage
 
@@ -190,15 +194,16 @@ a temporary toolkit store as the long-term settings architecture.
 
 | Implementation | Source |
 | --- | --- |
+| Shared HTTP wire DTOs | [radio-protocol](../../crates/radio-protocol/src/lib.rs) |
 | Public command facade and single event loop | [controller.rs](../../crates/osu-radio-client/src/controller.rs) |
-| Cross-domain coordination | [coordinator.rs](../../crates/osu-radio-client/src/controller/coordinator.rs) |
-| VM request execution and ordered coordinator results | [workflow.rs](../../crates/osu-radio-client/src/controller/workflow.rs) |
-| Library owner | [library.rs](../../crates/osu-radio-client/src/view_models/library.rs) |
-| Playlist owner and atomic item/track rows | [playlists.rs](../../crates/osu-radio-client/src/view_models/playlists.rs) |
-| Settings owner; audio/mods/folder workflow data | [settings.rs](../../crates/osu-radio-client/src/view_models/settings.rs), [volume.rs](../../crates/osu-radio-client/src/view_models/volume.rs), [mods.rs](../../crates/osu-radio-client/src/view_models/mods.rs), [folders.rs](../../crates/osu-radio-client/src/view_models/folders.rs) |
-| Player owner and primary command rules | [player.rs](../../crates/osu-radio-client/src/view_models/player.rs) |
-| Full queue projection and operation owner | [queue.rs](../../crates/osu-radio-client/src/view_models/queue.rs) |
-| Common media scheduler | [media.rs](../../crates/osu-radio-client/src/controller/media.rs) |
+| Direct modular controller orchestration | [library](../../crates/osu-radio-client/src/controller/library.rs), [playback](../../crates/osu-radio-client/src/controller/playback.rs), [playlists](../../crates/osu-radio-client/src/controller/playlists.rs), [queue](../../crates/osu-radio-client/src/controller/queue.rs), [settings](../../crates/osu-radio-client/src/controller/settings.rs), [folders](../../crates/osu-radio-client/src/controller/folders.rs), [media](../../crates/osu-radio-client/src/controller/media.rs), [system_media](../../crates/osu-radio-client/src/controller/system_media.rs) |
+| Canonical track cache by audio source ID | [track_cache.rs](../../crates/osu-radio-client/src/view_models/track_cache.rs) |
+| Library view model | [library.rs](../../crates/osu-radio-client/src/view_models/library.rs) |
+| Playlist view model and atomic item/track rows | [playlists.rs](../../crates/osu-radio-client/src/view_models/playlists.rs) |
+| Settings view model and audio/mods support | [settings.rs](../../crates/osu-radio-client/src/view_models/settings.rs), [volume.rs](../../crates/osu-radio-client/src/view_models/volume.rs), [mods.rs](../../crates/osu-radio-client/src/view_models/mods.rs) |
+| Folder-selection wizard view model | [folders.rs](../../crates/osu-radio-client/src/view_models/folders.rs) |
+| Player view model and primary command rules | [player.rs](../../crates/osu-radio-client/src/view_models/player.rs) |
+| Full queue projection and operation view model | [queue.rs](../../crates/osu-radio-client/src/view_models/queue.rs) |
 | QObject delivery/lifetime | [app_bridge.rs](../../apps/osu-radio-qt/src/app_bridge.rs) |
 | Domain Qt adapters and reusable track model | [qt_view_models.rs](../../apps/osu-radio-qt/src/qt_view_models.rs) |
 | Window composition | [Main.qml](../../apps/osu-radio-qt/qml/Main.qml) |

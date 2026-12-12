@@ -19,14 +19,15 @@ new database or an explicitly requested reset; ordinary startup never resets.
 | `apps/osu-radio-server` | Backend startup, HTTP transport and services; backend owns source-file access and streams audio by ID. |
 | `crates/radio-services` | Shared model services and transaction orchestration for server and CLI. |
 | `crates/radio-db` | Persistence boundary; concrete repositories own SQL and constraints; opaque transactions bind repositories. |
+| `crates/radio-protocol` | Shared HTTP wire DTOs (`serde` plus optional `openapi` feature enabled via server `docs`). |
 | `crates/osu-radio-client` | Toolkit-free frontend access, session/supervision, temporary audio downloads and playback worker. |
 | `crates/osu-radio-player` | Synchronous local-file MP3, Ogg/Vorbis and WAV playback, seek and volume; no HTTP, database or GUI. |
 | `crates/osu-radio-media-controls` | Local MPRIS/SMTC adapters, snapshot/event transport and native resource lifecycle; client owns playback rules. |
-| `apps/osu-radio-qt` | Qt VM adapters, track models, QML panels and standalone gallery; artwork cache, window interactions and assets. |
+| `apps/osu-radio-qt` | Qt VM adapters, track models, QML panels, artwork cache, window interactions and assets. |
 
 Qt (`apps/osu-radio-qt`) is the desktop GUI. Vizia has been removed.
 
-Preserve domain/backend/client/GUI boundaries. The GUI toolkit and child-process server are implementation details, not permanent requirements for future platforms. Track selection changes presentation independently of playback; explicit Play starts the selected track through the client-owned audio worker. Keep UI-only assets and classes out of client view models. The toolkit-free `AppController` coordinates five state-owning VMs through one event loop. The standalone Qt gallery stays offline and uses the opt-in client `mock` module. Frontends never access persistence directly.
+Preserve domain/backend/client/GUI boundaries. The GUI toolkit and child-process server are implementation details, not permanent requirements for future platforms. Track selection changes presentation independently of playback; explicit Play starts the selected track through the client-owned audio worker. Keep UI-only assets and classes out of client view models. The toolkit-free `AppController` coordinates the client view models and canonical `TrackCache` through one event loop. Frontends never access persistence directly.
 
 Architectural decisions belong to the user. Changes to crate boundaries, state ownership, dependencies, coordination, protocols, lifecycle or storage require the user's decision. Follow the approved decisions in [architecture](docs/agent/architecture.md); raise unexpected architectural questions before changing those decisions. QSettings is temporary storage, not the chosen future persistence contract.
 
