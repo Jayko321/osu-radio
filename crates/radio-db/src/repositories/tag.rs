@@ -17,10 +17,7 @@ impl TagRepository<'_> {
     /// Literal substring in already normalized tags. Resolve matching tag IDs first,
     /// then use the `tag_id` link index; never interpret user text as a SQL pattern.
     pub async fn matching_set_ids(&self, word: &str) -> Result<Vec<i32>> {
-        #[cfg(feature = "sqlite")]
-        let predicate = "instr(name, ?) > 0";
-        #[cfg(feature = "postgres")]
-        let predicate = "strpos(name, $1) > 0";
+        let predicate = super::sql_contains("name", &super::param(1));
         let statement = sea_orm::Statement::from_sql_and_values(
             self.connection.get_database_backend(),
             format!(
@@ -145,23 +142,12 @@ impl TagRepository<'_> {
     }
 
     pub async fn cleanup(&self) -> Result<()> {
-        tag::Entity::delete_many()
-            .filter(
-                Expr::exists(
-                    beatmap_set_tag::Entity::find()
-                        .select_only()
-                        .column(beatmap_set_tag::Column::TagId)
-                        .filter(
-                            Expr::col((beatmap_set_tag::Entity, beatmap_set_tag::Column::TagId))
-                                .equals((tag::Entity, tag::Column::Id)),
-                        )
-                        .into_query(),
-                )
-                .not(),
-            )
-            .exec(&self.connection)
-            .await?;
-        Ok(())
+        super::delete_unreferenced::<tag::Entity, beatmap_set_tag::Entity>(
+            &self.connection,
+            tag::Column::Id,
+            beatmap_set_tag::Column::TagId,
+        )
+        .await
     }
 }
 

@@ -1,29 +1,164 @@
 pub mod audio_mods;
-pub use audio_mods::AudioModsRepository;
 pub mod audio_source;
 pub mod audio_volume;
-pub use audio_volume::AudioVolumeRepository;
 pub mod beatmap;
 pub mod beatmap_metadata;
 pub mod beatmap_set;
+pub mod listening_history;
 pub mod osu_installation;
+pub mod playlist;
+pub mod queue;
+pub mod tag;
 pub mod user_data;
 
+pub use audio_mods::AudioModsRepository;
 pub use audio_source::AudioSourceRepository;
+pub use audio_volume::AudioVolumeRepository;
 pub use beatmap::BeatmapRepository;
 pub use beatmap_metadata::{BeatmapMetadataRepository, metadata_hash};
 pub use beatmap_set::BeatmapSetRepository;
-pub use osu_installation::{OsuInstallationRepository, RegisteredInstallation};
-pub use user_data::UserDataRepository;
-pub mod tag;
-pub use tag::TagRepository;
-
-pub mod queue;
-pub use queue::QueueRepository;
-pub mod playlist;
-pub use playlist::PlaylistRepository;
-pub mod listening_history;
 pub use listening_history::ListeningHistoryRepository;
+pub use osu_installation::{OsuInstallationRepository, RegisteredInstallation};
+pub use playlist::PlaylistRepository;
+pub use queue::QueueRepository;
+pub use tag::TagRepository;
+pub use user_data::UserDataRepository;
+
+use std::collections::HashMap;
+
+use sea_orm::{
+    ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter, QuerySelect, QueryTrait,
+    sea_query::{Expr, ExprTrait},
+};
+
+pub(crate) fn param(index: usize) -> String {
+    #[cfg(feature = "postgres")]
+    {
+        format!("${index}")
+    }
+    #[cfg(feature = "sqlite")]
+    {
+        let _ = index;
+        "?".to_owned()
+    }
+}
+
+pub(crate) fn placeholders(count: usize) -> String {
+    (1..=count).map(param).collect::<Vec<_>>().join(",")
+}
+
+struct SqlParams(Vec<sea_orm::Value>);
+
+impl SqlParams {
+    const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn push(&mut self, value: impl Into<sea_orm::Value>) -> String {
+        self.0.push(value.into());
+        param(self.0.len())
+    }
+
+    fn into_values(self) -> Vec<sea_orm::Value> {
+        self.0
+    }
+}
+
+fn sql_contains(haystack: &str, needle: &str) -> String {
+    #[cfg(feature = "sqlite")]
+    let func = "instr";
+    #[cfg(feature = "postgres")]
+    let func = "strpos";
+    format!("{func}({haystack}, {needle}) > 0")
+}
+
+pub(crate) fn normalize_search(text: Option<&str>) -> String {
+    text.unwrap_or_default().to_lowercase()
+}
+
+async fn delete_unreferenced<Target, Ref>(
+    connection: &sea_orm::DatabaseExecutor<'_>,
+    target_col: Target::Column,
+    ref_col: Ref::Column,
+) -> anyhow::Result<()>
+where
+    Target: EntityTrait,
+    Ref: EntityTrait,
+{
+    Target::delete_many()
+        .filter(
+            Expr::exists(
+                Ref::find()
+                    .select_only()
+                    .column(ref_col)
+                    .filter(
+                        Expr::col((Ref::default(), ref_col))
+                            .equals((Target::default(), target_col)),
+                    )
+                    .into_query(),
+            )
+            .not(),
+        )
+        .exec(connection)
+        .await?;
+    Ok(())
+}
+
+async fn query_for_sources<E, V>(
+    connection: &sea_orm::DatabaseExecutor<'_>,
+    kind: E::Column,
+    location: E::Column,
+    sources: &[crate::model::SourceType],
+    mut map: impl FnMut(E::Model) -> anyhow::Result<((String, String), V)>,
+) -> anyhow::Result<HashMap<(String, String), V>>
+where
+    E: EntityTrait,
+{
+    let mut values = HashMap::new();
+    for chunk in sources.chunks(250) {
+        let condition = chunk.iter().fold(Condition::any(), |condition, source| {
+            condition.add(
+                Condition::all()
+                    .add(kind.eq(source.kind()))
+                    .add(location.eq(source.location())),
+            )
+        });
+        for row in E::find().filter(condition).all(connection).await? {
+            let (key, value) = map(row)?;
+            values.insert(key, value);
+        }
+    }
+    Ok(values)
+}
+
+async fn query_for_audio_sources<V>(
+    connection: &sea_orm::DatabaseExecutor<'_>,
+    table: &str,
+    columns: &str,
+    ids: &[i32],
+    mut map: impl FnMut(sea_orm::QueryResult) -> anyhow::Result<V>,
+) -> anyhow::Result<HashMap<i32, V>> {
+    let mut values = HashMap::new();
+    for chunk in ids.chunks(500) {
+        let placeholders = placeholders(chunk.len());
+        let rows = connection
+            .query_all_raw(sea_orm::Statement::from_sql_and_values(
+                connection.get_database_backend(),
+                format!(
+                    "SELECT a.id, {columns} FROM audio_sources a \
+                     JOIN {table} t ON t.audio_kind = a.kind AND t.source_location = a.location \
+                     WHERE a.id IN ({placeholders})"
+                ),
+                chunk.iter().copied().map(sea_orm::Value::from),
+            ))
+            .await?;
+        for row in rows {
+            let id = row.try_get("", "id")?;
+            values.insert(id, map(row)?);
+        }
+    }
+    Ok(values)
+}
 
 /// Decode bulk reads as rows arrive, without retaining a second full `SQLx` result buffer.
 async fn query_all<T: sea_orm::FromQueryResult + Send>(

@@ -3,7 +3,7 @@ use crate::{
     model::{AudioModsProfile, SourceType},
 };
 use anyhow::Result;
-use sea_orm::{ConnectionTrait, EntityTrait, Set, sea_query::OnConflict};
+use sea_orm::{EntityTrait, Set, sea_query::OnConflict};
 use std::collections::HashMap;
 
 pub struct AudioModsRepository<'a> {
@@ -35,83 +35,54 @@ impl AudioModsRepository<'_> {
         .await?;
         Ok(())
     }
+
     pub async fn delete(&self, source: &SourceType) -> Result<()> {
         audio_mods::Entity::delete_by_id((source.kind().to_owned(), source.location().to_owned()))
             .exec(&self.connection)
             .await?;
         Ok(())
     }
+
     pub async fn for_sources(
         &self,
         sources: &[SourceType],
     ) -> Result<HashMap<(String, String), AudioModsProfile>> {
-        use sea_orm::{ColumnTrait, Condition, QueryFilter};
-        let mut values = HashMap::new();
-        for chunk in sources.chunks(250) {
-            let condition = chunk.iter().fold(Condition::any(), |condition, source| {
-                condition.add(
-                    Condition::all()
-                        .add(audio_mods::Column::AudioKind.eq(source.kind()))
-                        .add(audio_mods::Column::SourceLocation.eq(source.location())),
-                )
-            });
-            for row in audio_mods::Entity::find()
-                .filter(condition)
-                .all(&self.connection)
-                .await?
-            {
-                values.insert(
-                    (row.audio_kind, row.source_location),
-                    decode_profile(&row.mode, row.speed_percent, row.adjust_pitch)?,
-                );
-            }
-        }
-        Ok(values)
+        super::query_for_sources::<audio_mods::Entity, _>(
+            &self.connection,
+            audio_mods::Column::AudioKind,
+            audio_mods::Column::SourceLocation,
+            sources,
+            |row| {
+                let profile = decode_profile(&row.mode, row.speed_percent, row.adjust_pitch)?;
+                Ok(((row.audio_kind, row.source_location), profile))
+            },
+        )
+        .await
     }
 
     pub async fn for_audio_sources(&self, ids: &[i32]) -> Result<HashMap<i32, AudioModsProfile>> {
-        let mut profiles = HashMap::new();
-        for chunk in ids.chunks(500) {
-            let placeholders = (1..=chunk.len())
-                .map(|index| {
-                    #[cfg(feature = "postgres")]
-                    {
-                        format!("${index}")
-                    }
-                    #[cfg(feature = "sqlite")]
-                    {
-                        let _ = index;
-                        "?".to_owned()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            let rows = self
-                .connection
-                .query_all_raw(sea_orm::Statement::from_sql_and_values(
-                    self.connection.get_database_backend(),
-                    format!(
-                        "SELECT a.id, v.mode, v.speed_percent, v.adjust_pitch FROM audio_sources a \
-                    JOIN audio_mods v ON v.audio_kind = a.kind AND v.source_location = a.location \
-                    WHERE a.id IN ({placeholders})"
-                    ),
-                    chunk.iter().copied().map(sea_orm::Value::from),
-                ))
-                .await?;
-            for row in rows {
-                let profile = decode_profile(
+        super::query_for_audio_sources(
+            &self.connection,
+            "audio_mods",
+            "t.mode, t.speed_percent, t.adjust_pitch",
+            ids,
+            |row| {
+                decode_profile(
                     &row.try_get::<String>("", "mode")?,
                     row.try_get("", "speed_percent")?,
                     row.try_get("", "adjust_pitch")?,
-                )?;
-                profiles.insert(row.try_get("", "id")?, profile);
-            }
-        }
-        Ok(profiles)
+                )
+            },
+        )
+        .await
     }
 }
 
-fn decode_profile(mode: &str, speed_percent: i32, adjust_pitch: bool) -> Result<AudioModsProfile> {
+pub(crate) fn decode_profile(
+    mode: &str,
+    speed_percent: i32,
+    adjust_pitch: bool,
+) -> Result<AudioModsProfile> {
     let profile = AudioModsProfile {
         mode: mode.parse()?,
         speed_percent: u16::try_from(speed_percent)?,

@@ -3,7 +3,7 @@ use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QuerySelec
 
 use crate::{
     entities::user_data,
-    model::{AudioModsProfile, AudioModsSettings, AudioSettings, USER_DATA_ID, UserData},
+    model::{AudioModsSettings, AudioSettings, USER_DATA_ID, UserData},
 };
 
 pub struct UserDataRepository<'a> {
@@ -11,20 +11,20 @@ pub struct UserDataRepository<'a> {
 }
 
 impl UserDataRepository<'_> {
-    pub async fn audio_mods(&self) -> Result<AudioModsSettings> {
-        let row = user_data::Entity::find_by_id(USER_DATA_ID)
+    async fn row(&self) -> Result<user_data::Model> {
+        user_data::Entity::find_by_id(USER_DATA_ID)
             .one(&self.connection)
             .await?
-            .context("Settings row is missing")?;
-        let global_profile = AudioModsProfile {
-            mode: row.global_mods_mode.parse()?,
-            speed_percent: u16::try_from(row.global_mods_speed_percent)?,
-            adjust_pitch: row.global_mods_adjust_pitch,
-        };
-        anyhow::ensure!(
-            global_profile.is_valid(),
-            "Invalid stored audio mods profile"
-        );
+            .context("Settings row is missing")
+    }
+
+    pub async fn audio_mods(&self) -> Result<AudioModsSettings> {
+        let row = self.row().await?;
+        let global_profile = super::audio_mods::decode_profile(
+            &row.global_mods_mode,
+            row.global_mods_speed_percent,
+            row.global_mods_adjust_pitch,
+        )?;
         Ok(AudioModsSettings {
             individual_mods_enabled: row.individual_mods_enabled,
             global_profile,
@@ -54,10 +54,7 @@ impl UserDataRepository<'_> {
     }
 
     pub async fn audio_settings(&self) -> Result<AudioSettings> {
-        let row = user_data::Entity::find_by_id(USER_DATA_ID)
-            .one(&self.connection)
-            .await?
-            .context("Settings row is missing")?;
+        let row = self.row().await?;
         Ok(AudioSettings {
             individual_volume_enabled: row.individual_volume_enabled,
             global_volume_percent: u8::try_from(row.global_volume_percent)?,

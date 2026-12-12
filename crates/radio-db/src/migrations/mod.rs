@@ -55,7 +55,7 @@ impl MigratorTrait for Migrator {
 }
 
 // Child-first order is also valid for the legacy Diesel schema.
-const APPLICATION_TABLES: &[&str] = &[
+pub(crate) const APPLICATION_TABLES: &[&str] = &[
     "queue_entries",
     "audio_volume",
     "audio_mods",

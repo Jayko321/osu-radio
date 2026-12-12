@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use sea_orm::{
-    ColumnTrait, EntityTrait, QueryFilter, QuerySelect, QueryTrait, Set,
-    sea_query::{Expr, ExprTrait, OnConflict},
+    ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set,
+    sea_query::{Expr, OnConflict},
 };
 
 use crate::{
@@ -15,23 +15,12 @@ pub struct AudioSourceRepository<'a> {
 
 impl AudioSourceRepository<'_> {
     pub async fn cleanup(&self) -> Result<()> {
-        audio_source::Entity::delete_many()
-            .filter(
-                Expr::exists(
-                    beatmap::Entity::find()
-                        .select_only()
-                        .column(beatmap::Column::AudioSourceId)
-                        .filter(
-                            Expr::col((beatmap::Entity, beatmap::Column::AudioSourceId))
-                                .equals((audio_source::Entity, audio_source::Column::Id)),
-                        )
-                        .into_query(),
-                )
-                .not(),
-            )
-            .exec(&self.connection)
-            .await?;
-        Ok(())
+        super::delete_unreferenced::<audio_source::Entity, beatmap::Entity>(
+            &self.connection,
+            audio_source::Column::Id,
+            beatmap::Column::AudioSourceId,
+        )
+        .await
     }
 
     /// Fetch only playable queue IDs; removed/online items remain in queue history.
@@ -98,7 +87,7 @@ impl AudioSourceRepository<'_> {
     }
 }
 
-pub(crate) fn into_model(value: audio_source::Model) -> Result<AudioSource> {
+fn into_model(value: audio_source::Model) -> Result<AudioSource> {
     Ok(AudioSource {
         id: value.id,
         s_type: SourceType::from_parts(&value.kind, value.location)?,

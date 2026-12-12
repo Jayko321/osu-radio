@@ -105,6 +105,46 @@ async fn sql(database: &Database, statement: &str) {
         .unwrap();
 }
 
+async fn query_one(database: &Database, statement: &str) -> sea_orm::QueryResult {
+    database
+        .connection
+        .query_one_raw(sea_orm::Statement::from_string(
+            database.connection.get_database_backend(),
+            statement,
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn query_all(database: &Database, statement: &str) -> Vec<sea_orm::QueryResult> {
+    database
+        .connection
+        .query_all_raw(sea_orm::Statement::from_string(
+            database.connection.get_database_backend(),
+            statement,
+        ))
+        .await
+        .unwrap()
+}
+
+async fn applied_migration_count(database: &Database) -> usize {
+    use sea_orm_migration::MigratorTrait;
+    crate::migrations::Migrator::get_applied_migrations(&database.connection)
+        .await
+        .unwrap()
+        .len()
+}
+
+async fn register_installation(database: &Database, name: &str) -> crate::model::OsuInstallation {
+    database
+        .osu_installations()
+        .register(&marker(name), None)
+        .await
+        .unwrap()
+        .into_installation()
+}
+
 async fn missing_settings_do_not_recreate_the_singleton(database: &Database) {
     let transaction = database.begin().await.unwrap();
     transaction
@@ -157,16 +197,23 @@ async fn insert_legacy_set(
     installation_id: i32,
     imported: &ImportedBeatmapSet,
 ) -> crate::model::BeatmapSet {
-    use sea_orm::Statement;
-    #[cfg(feature = "postgres")]
-    let placeholders = "$1,$2,$3";
-    #[cfg(feature = "sqlite")]
-    let placeholders = "?,?,?";
-    let row = database.connection.query_one_raw(Statement::from_sql_and_values(
-        database.connection.get_database_backend(),
-        format!("INSERT INTO beatmap_sets (installation_id,online_id,hash) VALUES ({placeholders}) RETURNING id"),
-        [installation_id.into(), imported.online_id.into(), imported.hash.clone().into()],
-    )).await.unwrap().unwrap();
+    let placeholders = crate::repositories::placeholders(3);
+    let row = database
+        .connection
+        .query_one_raw(sea_orm::Statement::from_sql_and_values(
+            database.connection.get_database_backend(),
+            format!(
+                "INSERT INTO beatmap_sets (installation_id,online_id,hash) VALUES ({placeholders}) RETURNING id"
+            ),
+            [
+                installation_id.into(),
+                imported.online_id.into(),
+                imported.hash.clone().into(),
+            ],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
     crate::model::BeatmapSet {
         id: row.try_get("", "id").unwrap(),
         installation_id,
@@ -181,14 +228,10 @@ async fn insert_legacy_audio(
     database: &Database,
     source: &SourceType,
 ) -> crate::model::AudioSource {
-    use sea_orm::Statement;
-    #[cfg(feature = "postgres")]
-    let placeholders = "$1,$2";
-    #[cfg(feature = "sqlite")]
-    let placeholders = "?,?";
+    let placeholders = crate::repositories::placeholders(2);
     let row = database
         .connection
-        .query_one_raw(Statement::from_sql_and_values(
+        .query_one_raw(sea_orm::Statement::from_sql_and_values(
             database.connection.get_database_backend(),
             format!(
                 "INSERT INTO audio_sources (kind,location) VALUES ({placeholders}) RETURNING id"
@@ -213,8 +256,7 @@ async fn insert_legacy_beatmap(
     audio_source_id: Option<i32>,
     background_path: Option<String>,
 ) -> anyhow::Result<crate::model::Beatmap> {
-    use sea_orm::{Statement, Value};
-    let values: Vec<Value> = vec![
+    let values: Vec<sea_orm::Value> = vec![
         set_id.into(),
         imported.difficulty_name.clone().into(),
         imported.bpm.into(),
@@ -223,12 +265,18 @@ async fn insert_legacy_beatmap(
         audio_source_id.into(),
         background_path.clone().into(),
     ];
-    #[cfg(feature = "postgres")]
-    let placeholders = "$1,$2,$3,$4,$5,$6,$7";
-    #[cfg(feature = "sqlite")]
-    let placeholders = "?,?,?,?,?,?,?";
-    let row = database.connection.query_one_raw(Statement::from_sql_and_values(database.connection.get_database_backend(),
-        format!("INSERT INTO beatmaps (beatmap_set_id,difficulty_name,bpm,hash,metadata_hash,audio_source_id,background_path) VALUES ({placeholders}) RETURNING id"), values)).await?.unwrap();
+    let placeholders = crate::repositories::placeholders(values.len());
+    let row = database
+        .connection
+        .query_one_raw(sea_orm::Statement::from_sql_and_values(
+            database.connection.get_database_backend(),
+            format!(
+                "INSERT INTO beatmaps (beatmap_set_id,difficulty_name,bpm,hash,metadata_hash,audio_source_id,background_path) VALUES ({placeholders}) RETURNING id"
+            ),
+            values,
+        ))
+        .await?
+        .unwrap();
     Ok(crate::model::Beatmap {
         stars: None,
         status: None,
@@ -246,14 +294,7 @@ async fn insert_legacy_beatmap(
 }
 
 async fn assert_unrelated_table(database: &Database) {
-    let rows = database
-        .connection
-        .query_all_raw(sea_orm::Statement::from_string(
-            database.connection.get_database_backend(),
-            "SELECT id FROM unrelated_table",
-        ))
-        .await
-        .unwrap();
+    let rows = query_all(database, "SELECT id FROM unrelated_table").await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].try_get::<i32>("", "id").unwrap(), 42);
 }
@@ -577,24 +618,11 @@ async fn background_migration_preserves_existing_rows() {
 }
 
 async fn drop_application_tables(database: &Database) {
-    for table in [
-        "queue_entries",
-        "audio_volume",
-        "audio_mods",
-        "listening_history",
-        "playlist_items",
-        "playlists",
-        "playback_queue",
-        "beatmap_set_tags",
-        "tags",
-        "beatmaps",
-        "beatmap_sets",
-        "beatmap_metadata",
-        "audio_sources",
-        "osu_installations",
-        "user_data",
-        "seaql_migrations",
-    ] {
+    for table in crate::migrations::APPLICATION_TABLES
+        .iter()
+        .copied()
+        .chain(["seaql_migrations"])
+    {
         sql(database, &format!("DROP TABLE IF EXISTS {table}")).await;
     }
 }
@@ -613,13 +641,7 @@ async fn concurrent_schema_changes(database: &Database, url: &str) {
         first.unwrap();
         second.unwrap();
         assert_eq!(database.user_data().get().await.unwrap().id, 1);
-        assert_eq!(
-            crate::migrations::Migrator::get_applied_migrations(&database.connection)
-                .await
-                .unwrap()
-                .len(),
-            19
-        );
+        assert_eq!(applied_migration_count(database).await, 19);
         let (reset, migrate) = tokio::join!(database.reset(), other.migrate());
         reset.unwrap();
         migrate.unwrap();
