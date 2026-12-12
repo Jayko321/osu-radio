@@ -1,5 +1,5 @@
-use crate::{Backend, Error, Event, EventSender, Snapshot};
-use mpris_server::{Server, Signal};
+use crate::{Backend, Error, Snapshot};
+use mpris_server::{Server, Signal, zbus::Connection};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::watch;
 
@@ -45,31 +45,37 @@ pub(crate) async fn run(backend: &mut Backend) -> Result<(), Error> {
             loop {
                 tokio::select! {
                     biased;
-                    _ = backend.stop.changed() => break Ok(()),
-                    () = connection.closed() => break Err(Error::new("MPRIS session bus disconnected")),
+                    interrupted = wait_interrupted(&mut backend.stop, &connection) => break interrupted,
                     update = backend.snapshots.changed() => {
                         update.map_err(|error| Error::new(error.to_string()))?;
-                        let snapshot = backend.snapshots.borrow_and_update().clone();
-                        let current = publish(backend, snapshot, &instance)?;
-                        let properties = changes(&previous, &current);
-                        let seek = confirmed_seek(&previous.snapshot, &current.snapshot);
-                        published.send_replace(current.clone());
-                        let notify = async {
-                            server.properties_changed(properties).await.map_err(native_error)?;
-                            if let Some(position) = seek {
-                                server.emit(Signal::Seeked { position: transform::time(position) }).await.map_err(native_error)?;
-                            }
-                            Ok::<(), Error>(())
-                        };
-                        tokio::select! {
-                            biased;
-                            _ = backend.stop.changed() => break Ok(()),
-                            () = connection.closed() => break Err(Error::new("MPRIS session bus disconnected")),
-                            result = notify => result?,
-                        }
-                        previous = current;
                     }
                 }
+                let snapshot = backend.snapshots.borrow_and_update().clone();
+                let current = publish(backend, snapshot, &instance)?;
+                let properties = changes(&previous, &current);
+                let seek = confirmed_seek(&previous.snapshot, &current.snapshot);
+                published.send_replace(current.clone());
+                let notify = async {
+                    server
+                        .properties_changed(properties)
+                        .await
+                        .map_err(native_error)?;
+                    if let Some(position) = seek {
+                        server
+                            .emit(Signal::Seeked {
+                                position: transform::time(position),
+                            })
+                            .await
+                            .map_err(native_error)?;
+                    }
+                    Ok::<(), Error>(())
+                };
+                tokio::select! {
+                    biased;
+                    interrupted = wait_interrupted(&mut backend.stop, &connection) => break interrupted,
+                    result = notify => result?,
+                }
+                previous = current;
             }
         }
         .await
@@ -89,6 +95,17 @@ pub(crate) async fn run(backend: &mut Backend) -> Result<(), Error> {
     closed
 }
 
+async fn wait_interrupted(
+    stop: &mut watch::Receiver<bool>,
+    connection: &Connection,
+) -> Result<(), Error> {
+    tokio::select! {
+        biased;
+        _ = stop.changed() => Ok(()),
+        () = connection.closed() => Err(Error::new("MPRIS session bus disconnected")),
+    }
+}
+
 #[allow(clippy::needless_pass_by_value)] // Used directly as a Result::map_err callback.
 fn native_error(error: mpris_server::zbus::Error) -> Error {
     Error::new(format!("MPRIS: {error}"))
@@ -99,10 +116,4 @@ fn publish(backend: &mut Backend, snapshot: Snapshot, instance: &str) -> Result<
         eprintln!("MPRIS artwork: {error}");
     }
     Published::new(snapshot, backend.artwork.path(), instance)
-}
-
-fn send(events: &EventSender, event: Option<Event>) {
-    if let Some(event) = event {
-        let _ = events.send(event);
-    }
 }
