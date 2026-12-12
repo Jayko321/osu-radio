@@ -1,28 +1,28 @@
 use anyhow::Result;
 use radio_core::{OsuMarker, import_types::ImportedBeatmapSet};
-use radio_services::{ImportSummary, Services, model::OsuInstallation};
+use radio_services::{ImportSummary, model::OsuInstallation};
 use serde_json::json;
 
 use crate::{
     commands::{
         database::open_database,
-        helpers::{
-            beatmap_count, import_error, marker_to_json, print_json, select_marker, source_name,
-        },
+        helpers::{beatmap_count, import_error, marker_to_json, print_json, select_marker},
     },
     types::StoreArgs,
 };
 
 pub(crate) async fn store(args: StoreArgs) -> Result<()> {
-    let marker = select_marker(&args.filters, args.index, args.marker.as_deref()).await?;
-
-    let snapshot = match radio_scanner::import_snapshot(marker.clone()).await {
-        Ok(snapshot) => snapshot,
-        Err(error) => return Err(import_error(&marker, error)),
-    };
+    let marker = select_marker(&args.selection).await?;
+    let snapshot = radio_scanner::import_snapshot(marker.clone())
+        .await
+        .map_err(|error| import_error(&marker, error))?;
 
     let database = open_database().await?;
-    prepare_schema(&database, args.clear).await?;
+    if args.clear {
+        database.reset().await?;
+    } else {
+        database.migrate().await?;
+    }
 
     let registered = database.osu_installations().register(&marker, None).await?;
     let newly_registered = registered.was_created();
@@ -46,14 +46,6 @@ pub(crate) async fn store(args: StoreArgs) -> Result<()> {
     }
 
     Ok(())
-}
-
-async fn prepare_schema(database: &Services, clear: bool) -> Result<()> {
-    if clear {
-        database.reset().await
-    } else {
-        database.migrate().await
-    }
 }
 
 fn print_store_summary(
@@ -85,7 +77,7 @@ fn print_store_summary(
         summary.beatmap_sets,
         summary.beatmaps,
         summary.audio_sources,
-        source_name(marker.kind),
+        marker.kind.as_str(),
         marker.marker_path.display()
     );
 

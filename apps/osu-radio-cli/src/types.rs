@@ -83,7 +83,7 @@ impl From<DepthArg> for DiscoveryDepth {
 }
 
 #[derive(Debug, Args)]
-pub(crate) struct ImportArgs {
+pub(crate) struct MarkerSelection {
     #[command(flatten)]
     pub(crate) filters: MarkerFilters,
     #[arg(
@@ -98,6 +98,12 @@ pub(crate) struct ImportArgs {
         help = "Import from an explicit marker file, such as client.realm or osu!.db."
     )]
     pub(crate) marker: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ImportArgs {
+    #[command(flatten)]
+    pub(crate) selection: MarkerSelection,
     #[arg(
         long,
         default_value_t = DEFAULT_IMPORT_LIMIT,
@@ -114,19 +120,7 @@ pub(crate) struct ImportArgs {
 #[derive(Debug, Args)]
 pub(crate) struct StoreArgs {
     #[command(flatten)]
-    pub(crate) filters: MarkerFilters,
-    #[arg(
-        long,
-        value_name = "INDEX",
-        help = "Select a discovered installation by the 1-based index shown by `scan`."
-    )]
-    pub(crate) index: Option<usize>,
-    #[arg(
-        long,
-        value_name = "PATH",
-        help = "Import from an explicit marker file, such as client.realm or osu!.db."
-    )]
-    pub(crate) marker: Option<PathBuf>,
+    pub(crate) selection: MarkerSelection,
     #[arg(
         long,
         help = "Reset application tables before importing, discarding stored beatmaps and registered osu! folders."

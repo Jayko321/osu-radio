@@ -21,11 +21,7 @@ pub(crate) async fn open_database() -> Result<Services> {
     let database_url = env::var(DATABASE_URL_ENV)
         .with_context(|| format!("{DATABASE_URL_ENV} must be set in .env"))?;
 
-    connect(&database_url).await
-}
-
-async fn connect(database_url: &str) -> Result<Services> {
-    let database = Services::connect(database_url)
+    let database = Services::connect(&database_url)
         .await
         .context("Failed to connect to the configured database")?;
 

@@ -6,35 +6,31 @@ use std::{
 
 use radio_core::OsuKind;
 
-use super::sweep::marker_kind;
-
 const STORAGE_INI_MAX_BYTES: u64 = 64 * 1024;
 
 pub(crate) fn known_candidates(roots: &[PathBuf]) -> Vec<(OsuKind, PathBuf)> {
     let (lazer_dirs, stable_dirs) = if roots.is_empty() {
         (default_lazer_dirs(), default_stable_dirs())
     } else {
-        (lazer_dirs_under(roots), stable_dirs_under(roots))
+        (dirs_under(roots, "osu"), dirs_under(roots, "osu!"))
     };
 
     let mut candidates = Vec::new();
     for dir in lazer_dirs {
-        candidates.push(dir.join("client.realm"));
+        candidates.push((OsuKind::Lazer, dir.join("client.realm")));
 
         if let Some(relocated) = read_storage_ini_full_path(&dir.join("storage.ini")) {
-            candidates.push(relocated.join("client.realm"));
+            candidates.push((OsuKind::Lazer, relocated.join("client.realm")));
         }
     }
     for dir in stable_dirs {
-        candidates.push(dir.join("osu!.db"));
+        candidates.push((OsuKind::Stable, dir.join("osu!.db")));
     }
 
     let mut seen = HashSet::new();
     candidates
         .into_iter()
-        .filter(|path| seen.insert(path.clone()))
-        .filter(|path| path.is_file())
-        .filter_map(|path| Some((marker_kind(&path)?, path)))
+        .filter(|(_, path)| seen.insert(path.clone()) && path.is_file())
         .collect()
 }
 
@@ -52,17 +48,10 @@ fn env_path(key: &str) -> Option<PathBuf> {
     (!value.is_empty()).then(|| PathBuf::from(value))
 }
 
-fn lazer_dirs_under(roots: &[PathBuf]) -> Vec<PathBuf> {
+fn dirs_under(roots: &[PathBuf], child: &str) -> Vec<PathBuf> {
     roots
         .iter()
-        .flat_map(|root| [root.clone(), root.join("osu")])
-        .collect()
-}
-
-fn stable_dirs_under(roots: &[PathBuf]) -> Vec<PathBuf> {
-    roots
-        .iter()
-        .flat_map(|root| [root.clone(), root.join("osu!")])
+        .flat_map(|root| [root.clone(), root.join(child)])
         .collect()
 }
 
@@ -91,13 +80,11 @@ fn default_stable_dirs() -> Vec<PathBuf> {
         "USERPROFILE",
         "ProgramFiles",
         "ProgramW6432",
+        "ProgramFiles(x86)",
     ] {
         if let Some(base) = env_path(key) {
             dirs.push(base.join("osu!"));
         }
-    }
-    if let Some(base) = env_path("ProgramFiles(x86)") {
-        dirs.push(base.join("osu!"));
     }
 
     for root in super::system_scan_roots() {
@@ -123,17 +110,15 @@ fn default_stable_dirs() -> Vec<PathBuf> {
 #[cfg(all(unix, not(target_os = "macos")))]
 fn default_lazer_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    let home = home_dir();
 
-    match env_path("XDG_DATA_HOME") {
-        Some(data_home) => dirs.push(data_home.join("osu")),
-        None => {
-            if let Some(home) = home_dir() {
-                dirs.push(home.join(".local/share/osu"));
-            }
-        }
+    if let Some(data_home) = env_path("XDG_DATA_HOME") {
+        dirs.push(data_home.join("osu"));
+    } else if let Some(home) = &home {
+        dirs.push(home.join(".local/share/osu"));
     }
 
-    if let Some(home) = home_dir() {
+    if let Some(home) = home {
         dirs.push(home.join(".var/app/sh.ppy.osu/data/osu"));
     }
 

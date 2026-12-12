@@ -1,15 +1,6 @@
-#![allow(
-    clippy::expect_used,
-    clippy::manual_assert,
-    clippy::panic,
-    clippy::unwrap_used
-)]
+#![allow(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
-use std::{
-    env,
-    path::{Path, PathBuf},
-    process::Command,
-};
+use std::{env, path::PathBuf, process::Command};
 
 const HELPER_NAME: &str = "osu-lazer-realm-parser";
 
@@ -54,28 +45,21 @@ fn main() {
             )
         });
 
-    if !status.success() {
-        panic!("dotnet failed to build {} ({status})", project.display());
-    }
+    assert!(
+        status.success(),
+        "dotnet failed to build {} ({status})",
+        project.display()
+    );
 
-    let helper_path = output_dir.join(executable_name(HELPER_NAME));
-    if !helper_path.is_file() {
-        panic!(
-            "dotnet reported success but did not produce {}",
-            helper_path.display()
-        );
-    }
+    let helper_path = output_dir.join(format!("{HELPER_NAME}{}", env::consts::EXE_SUFFIX));
+    assert!(
+        helper_path.is_file(),
+        "dotnet reported success but did not produce {}",
+        helper_path.display()
+    );
 
     println!(
         "cargo:rustc-env=OSU_LAZER_REALM_PARSER_BUILT_PATH={}",
         helper_path.display()
     );
-}
-
-fn executable_name(name: &str) -> PathBuf {
-    if cfg!(windows) {
-        Path::new(&format!("{name}.exe")).to_path_buf()
-    } else {
-        Path::new(name).to_path_buf()
-    }
 }

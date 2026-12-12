@@ -157,6 +157,7 @@ fn collection_guid_validates_every_character_and_record_types_are_explicit() {
 #[cfg(unix)]
 mod helper_process {
     use std::{
+        ffi::OsStr,
         fs,
         os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
@@ -208,6 +209,7 @@ mod helper_process {
             return;
         }
 
+        let exe = std::env::current_exe().unwrap();
         for (mode, collection) in [
             (
                 "valid",
@@ -221,21 +223,15 @@ mod helper_process {
             let (directory, helper) = fake_helper(&format!(
                 "printf '%s\\n' '{{\"source\":\"Lazer\",\"beatmaps\":[{{\"metadata\":{{\"title\":\"override\"}}}}]}}' '{collection}'"
             ));
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            child.env_clear().args([
-                "--exact",
+            run_isolated_test(
+                &exe,
                 "lazer::tests::helper_process::default_and_compatibility_imports_honor_the_runtime_helper_and_validate_collections",
-                "--nocapture",
-            ]).env(FIXTURE, mode).env("OSU_LAZER_REALM_PARSER_PATH", helper).current_dir(directory.path());
-            if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
-                child.env("LLVM_PROFILE_FILE", profile);
-            }
-            let output = child.output().unwrap();
-            assert!(
-                output.status.success(),
-                "{mode}: {}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
+                directory.path(),
+                mode,
+                &[
+                    (FIXTURE, OsStr::new(mode)),
+                    ("OSU_LAZER_REALM_PARSER_PATH", helper.as_os_str()),
+                ],
             );
         }
     }
@@ -282,25 +278,11 @@ mod helper_process {
         let cwd = TempDir::new().unwrap();
 
         let run = |expected: &str, helper_env: Option<&Path>| {
-            let mut child = std::process::Command::new(&executable);
-            child
-                .env_clear()
-                .args(["--exact", TEST, "--nocapture"])
-                .env(FIXTURE, expected)
-                .current_dir(cwd.path());
+            let mut envs = vec![(FIXTURE, OsStr::new(expected))];
             if let Some(helper_env) = helper_env {
-                child.env("OSU_LAZER_REALM_PARSER_PATH", helper_env);
+                envs.push(("OSU_LAZER_REALM_PARSER_PATH", helper_env.as_os_str()));
             }
-            if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
-                child.env("LLVM_PROFILE_FILE", profile);
-            }
-            let output = child.output().unwrap();
-            assert!(
-                output.status.success(),
-                "{expected}: {}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+            run_isolated_test(&executable, TEST, cwd.path(), expected, &envs);
         };
         run("installed", None);
         run("explicit", Some(&explicit));
@@ -543,6 +525,33 @@ mod helper_process {
         }
     }
 
+    fn run_isolated_test(
+        executable: &Path,
+        test: &str,
+        cwd: &Path,
+        label: &str,
+        envs: &[(&str, &OsStr)],
+    ) {
+        let mut child = std::process::Command::new(executable);
+        child
+            .env_clear()
+            .args(["--exact", test, "--nocapture"])
+            .current_dir(cwd);
+        for &(key, value) in envs {
+            child.env(key, value);
+        }
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            child.env("LLVM_PROFILE_FILE", profile);
+        }
+        let output = child.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{label}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     fn fake_helper(body: &str) -> (TempDir, PathBuf) {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("realm helper");
@@ -718,6 +727,7 @@ async fn imports_real_realm_fixtures_with_the_production_helper() {
 #[tokio::test]
 async fn real_realm_metadata_and_file_references_round_trip_without_modifying_the_database() {
     use super::scanner::import_snapshot_from_lazer_realm_with_helper;
+    use radio_core::import_types::BeatmapStatus;
 
     let (_temp, fixtures) = real_realm_fixtures();
     let path = fixtures.join("metadata.realm");
@@ -735,7 +745,6 @@ async fn real_realm_metadata_and_file_references_round_trip_without_modifying_th
     assert_eq!(set.online_id, None, "overflowing Realm long must not wrap");
     assert_eq!(set.hash.as_deref(), Some("rich-set"));
     assert_eq!(set.beatmaps.len(), 4);
-    use radio_core::import_types::BeatmapStatus;
     assert_eq!(set.ranked_at_ms, Some(1_600_000_000_456));
     assert_eq!(set.submitted_at_ms, Some(1_500_000_000_123));
     assert_eq!(
