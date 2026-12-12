@@ -1,20 +1,28 @@
 //! Shared application workflows. Adapters own presentation and decoded artwork, and acknowledge
 //! every artwork delivery only after decoding and cache installation (or stale-result discard).
-use crate::{OsuFolder, ServerOptions, Session, Track, TrackNamePreferences, describe};
-use std::{future::Future, path::PathBuf, sync::Arc, time::Duration};
+use crate::{ApiClient, OsuFolder, ServerOptions, Session, Track, TrackNamePreferences, describe};
+use std::{collections::HashSet, future::Future, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     runtime::Handle,
     sync::{mpsc, oneshot, watch},
     task::{AbortHandle, JoinSet},
 };
-mod coordinator;
+
+mod folders;
+mod library;
 pub(crate) mod media;
+mod playback;
+mod playlists;
+mod queue;
+mod settings;
 mod system_media;
-pub(crate) mod workflow;
+
 use crate::view_models::{
-    AudioSettingsState, FolderSelection, LibraryViewModel, PlayerPresentation, PlayerViewModel,
-    PlaylistAction, PlaylistTrack, PlaylistsState, PlaylistsViewModel, QueueView, QueueViewModel,
-    SettingsGroup, SettingsPreferences, SettingsViewModel, TrackSort, folders, playlists, queue,
+    AudioSettingsState, FolderSelection, FolderSelectionViewModel, LibraryViewModel,
+    PlayerPresentation, PlayerViewModel, PlaylistAction, PlaylistTrack, PlaylistsState,
+    PlaylistsViewModel, QueueView, QueueViewModel, SettingsGroup, SettingsPreferences,
+    SettingsViewModel, TrackCache, TrackSort, folders as folder_vm, player as player_vm,
+    playlists as playlist_vm, queue as queue_vm,
 };
 #[cfg(test)]
 pub(crate) use media::MediaJob;
@@ -27,6 +35,7 @@ pub enum SettingsRetry {
     Load,
     Browse,
 }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConnectionStatus {
     Disconnected,
@@ -34,6 +43,7 @@ pub enum ConnectionStatus {
     Connected,
     Failed(String),
 }
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OperationStatus {
     pub loading: bool,
@@ -41,12 +51,14 @@ pub struct OperationStatus {
     pub retry: Option<SettingsRetry>,
     pub busy: bool,
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MediaTicket {
     pub generation: u64,
     pub audio_id: i32,
     pub serial: u64,
 }
+
 #[derive(Debug)]
 pub enum AppCommand {
     ConnectSystemMedia {
@@ -126,6 +138,7 @@ pub enum AppCommand {
     },
     Shutdown,
 }
+
 #[derive(Clone, Debug)]
 pub enum AppUpdate {
     UiResumed,
@@ -187,6 +200,7 @@ pub struct AppController {
     commands: mpsc::UnboundedSender<AppCommand>,
     stopped: watch::Receiver<bool>,
 }
+
 impl AppController {
     pub fn spawn(
         runtime: &Handle,
@@ -203,13 +217,16 @@ impl AppController {
         });
         Self { commands, stopped }
     }
+
     pub fn send(&self, command: AppCommand) {
         let _ = self.commands.send(command);
     }
+
     pub async fn shutdown(&self) {
         self.send(AppCommand::Shutdown);
         let _ = self.stopped.clone().wait_for(|done| *done).await;
     }
+
     /// Starts native initialization with the current playback snapshot. Native failure is
     /// diagnosed asynchronously and disables this integration until application restart.
     pub async fn connect_system_media(
@@ -224,10 +241,12 @@ impl AppController {
             ))
         })
     }
+
     /// Requests publication of the latest client-owned state; normal updates publish automatically.
     pub fn publish_system_media(&self) {
         self.send(AppCommand::PublishSystemMedia);
     }
+
     /// Keep the native window alive until this returns. Safe before or after ordinary shutdown.
     pub async fn disconnect_system_media(&self) {
         let (completed, result) = oneshot::channel();
@@ -250,13 +269,13 @@ pub(crate) enum Completed {
         revision: u64,
         result: Result<crate::models::AudioModsSettings, String>,
     },
-    Playlist(playlists::PlaylistEvent),
-    PlaybackRetry(queue::PendingPlayback),
+    Playlist(playlist_vm::PlaylistEvent),
+    PlaybackRetry(queue_vm::PendingPlayback),
     PlaybackCommand {
-        pending: queue::PendingPlayback,
+        pending: queue_vm::PendingPlayback,
         result: Result<crate::models::PlaybackAssignment, String>,
     },
-    FolderSelection(folders::FolderEvent),
+    FolderSelection(folder_vm::FolderEvent),
     Connected(Result<Session, String>),
     Library {
         request: u64,
@@ -280,20 +299,37 @@ pub(crate) enum Completed {
     },
     Cancelled,
 }
+
+pub(crate) fn spawn_cancellable(
+    tasks: &mut JoinSet<Completed>,
+    cancel: &watch::Sender<bool>,
+    future: impl Future<Output = Completed> + Send + 'static,
+) -> AbortHandle {
+    let mut cancel = cancel.subscribe();
+    tasks.spawn(async move {
+        tokio::select! {
+            result = future => result,
+            _ = cancel.wait_for(|value| *value) => Completed::Cancelled,
+        }
+    })
+}
+
 #[allow(clippy::struct_excessive_bools)]
 pub(crate) struct Controller {
     pub(crate) system_media: Option<osu_radio_media_controls::MediaControls>,
     system_events: Option<osu_radio_media_controls::EventReceiver>,
     system_media_failed: bool,
     pub(crate) discord: crate::discord::Service,
+    pub(crate) tracks: TrackCache,
     pub(crate) library: LibraryViewModel,
     pub(crate) playlists: PlaylistsViewModel,
     pub(crate) settings: SettingsViewModel,
+    pub(crate) folder_selection: FolderSelectionViewModel,
     pub(crate) player: PlayerViewModel,
     pub(crate) upcoming: QueueViewModel,
     pub(crate) media: MediaScheduler,
-    folder_events: mpsc::UnboundedReceiver<folders::FolderEvent>,
-    folder_sender: mpsc::UnboundedSender<folders::FolderEvent>,
+    folder_events: mpsc::UnboundedReceiver<folder_vm::FolderEvent>,
+    folder_sender: mpsc::UnboundedSender<folder_vm::FolderEvent>,
     options: ServerOptions,
     emit: Arc<dyn Fn(AppUpdate) + Send + Sync>,
     ui_visible: Arc<std::sync::atomic::AtomicBool>,
@@ -311,6 +347,7 @@ pub(crate) struct Controller {
     audio_task: Option<AbortHandle>,
     audio_gate: Arc<tokio::sync::Semaphore>,
 }
+
 impl Controller {
     pub(crate) fn new(options: ServerOptions, emit: Arc<dyn Fn(AppUpdate) + Send + Sync>) -> Self {
         let ui_visible = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -344,9 +381,11 @@ impl Controller {
             system_events: None,
             system_media_failed: false,
             discord: crate::discord::Service::default(),
+            tracks: TrackCache::default(),
             library: LibraryViewModel::default(),
             playlists: PlaylistsViewModel::default(),
             settings: SettingsViewModel::default(),
+            folder_selection: FolderSelectionViewModel::default(),
             player: PlayerViewModel::default(),
             upcoming: QueueViewModel::default(),
             media: MediaScheduler::default(),
@@ -368,6 +407,151 @@ impl Controller {
             audio_task: None,
             audio_gate: Arc::new(tokio::sync::Semaphore::new(1)),
         }
+    }
+
+    pub(crate) fn api(&self) -> Option<ApiClient> {
+        self.session.as_ref().map(|session| session.api().clone())
+    }
+
+    pub(crate) fn track(&self, id: i32) -> Option<&Track> {
+        self.tracks.get(id)
+    }
+
+    pub(crate) fn track_overrides(
+        &self,
+        audio_id: i32,
+        restore_duration: bool,
+    ) -> crate::view_models::track_cache::TrackOverrides {
+        use crate::view_models::track_cache::{FieldOverride, TrackOverrides};
+        TrackOverrides {
+            duration: if restore_duration {
+                FieldOverride::from_map(&self.media.durations, audio_id)
+            } else {
+                FieldOverride::Keep
+            },
+            volume: FieldOverride::from_map(&self.settings.volume.overrides, audio_id),
+            mods: FieldOverride::from_map(&self.settings.mods.editor.overrides, audio_id),
+        }
+    }
+
+    pub(crate) fn prune_track_cache(&mut self) {
+        let mut referenced = HashSet::new();
+        referenced.extend(self.library.track_ids.iter().copied());
+        if let Some(id) = self.library.selected {
+            referenced.insert(id);
+        }
+        if let Some(playlist) = &self.playlists.view.active {
+            for item in &playlist.items {
+                if let Some(id) = item.audio_source_id {
+                    referenced.insert(id);
+                }
+            }
+        }
+        for entry in &self.upcoming.entries {
+            if let Some(id) = entry.audio_source_id {
+                referenced.insert(id);
+            }
+        }
+        if let Some(id) = self.player.current_audio_id {
+            referenced.insert(id);
+        }
+        if let Some(id) = self.player.selected_audio_id() {
+            referenced.insert(id);
+        }
+        if let Some(id) = self
+            .player
+            .assignment
+            .as_ref()
+            .and_then(|assignment| assignment.current_audio_source_id)
+        {
+            referenced.insert(id);
+        }
+        self.tracks.retain_referenced(&referenced);
+    }
+
+    pub(crate) fn connect(&mut self) {
+        if self.connecting || self.session.is_some() {
+            return;
+        }
+        self.connecting = true;
+        (self.emit)(AppUpdate::Connection(ConnectionStatus::Connecting));
+        self.library.connection_pending();
+        self.settings.connection_pending();
+        self.emit_statuses();
+        let options = self.options.clone();
+        let cancel = self.cancel.subscribe();
+        self.tasks.spawn(async move {
+            Completed::Connected(
+                Session::start_cancellable(options, cancel)
+                    .await
+                    .map_err(|error| describe(&error)),
+            )
+        });
+    }
+
+    pub(crate) fn emit_selection(&mut self) {
+        // Detail loading has no replacement selection yet; retain the displayed track.
+        if self.playlists.view.showing_detail() && self.playlists.view.active.is_none() {
+            self.emit_player();
+            self.reconcile_media();
+            return;
+        }
+        self.emit_volume();
+        self.emit_mods();
+        let previous = self.player.selected_track(&self.tracks);
+        let next_ref = if self.playlists.view.showing_detail() {
+            self.playlists
+                .view
+                .selected_item()
+                .cloned()
+                .map(|item| player_vm::SelectedTrack::PlaylistItem(Box::new(item)))
+        } else {
+            self.library
+                .selected
+                .filter(|id| self.tracks.contains(*id))
+                .map(player_vm::SelectedTrack::Cached)
+        };
+        let next = next_ref
+            .as_ref()
+            .and_then(|selected| selected.project(&self.tracks));
+        self.media
+            .selection_changed(previous.as_ref(), next.as_ref());
+        self.player.select(next_ref);
+        (self.emit)(AppUpdate::TrackSelected(next));
+        self.emit_player();
+        self.reconcile_media();
+    }
+
+    pub(crate) fn emit_statuses(&self) {
+        (self.emit)(AppUpdate::LibraryStatus(self.library.status.clone()));
+        (self.emit)(AppUpdate::FolderStatus(self.settings.status.clone()));
+    }
+
+    pub(crate) fn set_ui_visible(&mut self, visible: bool) {
+        self.ui_visible
+            .store(visible, std::sync::atomic::Ordering::Relaxed);
+        self.media.gui_hidden = !visible;
+        if visible {
+            (self.emit)(AppUpdate::LibraryTracksReplaced {
+                tracks: self.library.project_tracks(&self.tracks),
+                invalidate_artwork: false,
+            });
+            (self.emit)(AppUpdate::PlaylistTracksReplaced {
+                tracks: self.playlists.project_tracks(&self.tracks),
+                invalidate_artwork: false,
+            });
+            (self.emit)(AppUpdate::LibrarySelected(self.library.selected));
+            self.emit_playlists();
+            self.emit_queue();
+            self.emit_player();
+            self.emit_statuses();
+            (self.emit)(AppUpdate::UiResumed);
+        } else {
+            self.media.visible = Some(Vec::new());
+            self.media.close_queue_demand();
+            self.playlists.pending_images.clear();
+        }
+        self.reconcile_media();
     }
 
     async fn run(mut self, mut commands: mpsc::UnboundedReceiver<AppCommand>) {
@@ -453,10 +637,15 @@ impl Controller {
             let _ = session.shutdown().await;
         }
     }
-    fn task(&mut self, future: impl Future<Output = Completed> + Send + 'static) -> AbortHandle {
-        workflow::spawn_cancellable(&mut self.tasks, &self.cancel, future)
+
+    pub(crate) fn task(
+        &mut self,
+        future: impl Future<Output = Completed> + Send + 'static,
+    ) -> AbortHandle {
+        spawn_cancellable(&mut self.tasks, &self.cancel, future)
     }
-    #[allow(clippy::too_many_lines)] // Keep command-to-workflow routing in one place.
+
+    #[allow(clippy::too_many_lines)] // Keep command routing in one place.
     pub(crate) fn command(&mut self, command: AppCommand) {
         match command {
             AppCommand::ConnectSystemMedia { context, completed } => {
@@ -540,15 +729,7 @@ impl Controller {
                 }
             }
             AppCommand::RefreshFolders => self.refresh_folders(),
-            AppCommand::SelectTrack(id) => {
-                self.finish_volume_editing();
-                let available = id.is_none_or(|id| self.track(id).is_some());
-                if self.library.select(id, available) {
-                    (self.emit)(AppUpdate::LibrarySelected(id));
-                    self.emit_selection();
-                    self.media.prioritize_selected(id);
-                }
-            }
+            AppCommand::SelectTrack(id) => self.select_track(id),
             AppCommand::SelectFolder(id) => {
                 if self.settings.select_folder(id) {
                     (self.emit)(AppUpdate::FolderSelected(id));
@@ -570,14 +751,12 @@ impl Controller {
             AppCommand::MediaInstalled { ticket, available } => self.media.installed(
                 ticket,
                 available,
-                self.player
-                    .selected_track
-                    .as_ref()
-                    .map(|track| track.audio_source_id),
-                &self.upcoming.view,
+                self.player.selected_audio_id(),
+                &self.upcoming.entries,
             ),
         }
     }
+
     #[allow(clippy::too_many_lines)] // Keep completion routing and stale-result checks together.
     pub(crate) fn complete(&mut self, result: Completed) {
         match result {
@@ -643,7 +822,6 @@ impl Controller {
             } => {
                 self.library_loaded(request, invalidate_artwork, result);
             }
-
             Completed::Folders(result) => self.folders_loaded(result),
             Completed::Registered(result) => self.folder_registered(result),
             Completed::MediaArtwork { ticket, bytes } => self.artwork_completed(ticket, bytes),
@@ -662,10 +840,14 @@ pub(crate) fn failure(message: String, retry: SettingsRetry) -> OperationStatus 
         ..Default::default()
     }
 }
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
 
     pub(crate) fn controller() -> (Controller, Arc<Mutex<Vec<AppUpdate>>>) {
         let updates = Arc::new(Mutex::new(Vec::new()));
@@ -683,16 +865,31 @@ pub(crate) mod tests {
             updates,
         )
     }
-    pub(crate) fn queue_row(track: Track, id: i64) -> crate::view_models::QueueRow {
-        crate::view_models::QueueRow {
+
+    pub(crate) fn queue_item(state: &mut Controller, track: Track, id: i64) -> queue_vm::QueueItem {
+        let audio_id = track.audio_source_id;
+        let cover = track.cover_beatmap_id;
+        if audio_id >= 0 && !state.tracks.contains(audio_id) {
+            state.tracks.insert_for_test(track);
+        }
+        queue_vm::QueueItem {
             id: crate::models::QueueEntryId::new(id).unwrap(),
             position: usize::try_from(id.saturating_sub(1)).unwrap(),
-            audio_source_id: Some(track.audio_source_id),
+            audio_source_id: (audio_id >= 0).then_some(audio_id),
             playlist_item_id: None,
             availability: crate::models::QueueAvailability::Available,
-            track,
+            difficulty_name: None,
+            cover_beatmap_id: cover,
+            fallback: None,
         }
     }
+
+    pub(crate) fn set_current_track(state: &mut Controller, track: Track) {
+        let id = track.audio_source_id;
+        state.tracks.insert_for_test(track);
+        state.player.current_audio_id = (id >= 0).then_some(id);
+    }
+
     pub(crate) fn track(id: i32) -> Track {
         Track {
             audio_source_id: id,
@@ -714,6 +911,7 @@ pub(crate) mod tests {
             }),
         }
     }
+
     fn folder(id: i32) -> OsuFolder {
         OsuFolder {
             id,
@@ -725,6 +923,7 @@ pub(crate) mod tests {
             last_scanned_at: None,
         }
     }
+
     #[cfg(unix)]
     pub(crate) async fn test_session() -> (tempfile::TempDir, Session) {
         use std::os::unix::fs::PermissionsExt;
@@ -744,6 +943,45 @@ pub(crate) mod tests {
         .unwrap();
         (directory, session)
     }
+
+    #[tokio::test]
+    async fn cancellation_drops_inflight_resources_and_ready_work_keeps_its_result() {
+        struct Resource(Arc<AtomicBool>);
+        impl Drop for Resource {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let mut tasks = JoinSet::new();
+        let (cancel, _receiver) = watch::channel(false);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let resource = Resource(dropped.clone());
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let handle = spawn_cancellable(&mut tasks, &cancel, async move {
+            let _resource = resource;
+            entered.send(()).unwrap();
+            std::future::pending().await
+        });
+        ready.await.unwrap();
+        cancel.send(true).unwrap();
+        assert!(matches!(
+            tasks.join_next().await.unwrap().unwrap(),
+            Completed::Cancelled
+        ));
+        assert!(handle.is_finished());
+        assert!(dropped.load(Ordering::SeqCst));
+        cancel.send(false).unwrap();
+        spawn_cancellable(&mut tasks, &cancel, async {
+            Completed::Queue {
+                request: 17,
+                result: Err("observed result".into()),
+            }
+        });
+        assert!(
+            matches!(tasks.join_next().await.unwrap().unwrap(), Completed::Queue { request: 17, result: Err(error) } if error == "observed result")
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn retry_commands_reopen_picker_or_reload_failed_list() {
@@ -769,6 +1007,7 @@ pub(crate) mod tests {
         state.tasks.abort_all();
         state.session.take().unwrap().shutdown().await.unwrap();
     }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn failed_refresh_resumes_visible_and_selected_media_queued_while_loading() {
@@ -799,7 +1038,10 @@ pub(crate) mod tests {
             result: Err("refresh failed".into()),
         });
         assert_eq!(state.library.selected, Some(2));
-        assert_eq!(state.library.tracks, vec![track(1), track(2)]);
+        assert_eq!(
+            state.library.project_tracks(&state.tracks),
+            vec![track(1), track(2)]
+        );
         state.start_media();
         assert!(state.media.queue.is_empty());
         assert_eq!(state.media.jobs.len(), 2);
@@ -812,6 +1054,7 @@ pub(crate) mod tests {
         state.tasks.abort_all();
         state.session.take().unwrap().shutdown().await.unwrap();
     }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn search_debounces_cancels_and_ignores_late_success_and_error() {
@@ -842,7 +1085,10 @@ pub(crate) mod tests {
                 invalidate_artwork: true,
                 result,
             });
-            assert_eq!(state.library.tracks, vec![track(1), track(2)]);
+            assert_eq!(
+                state.library.project_tracks(&state.tracks),
+                vec![track(1), track(2)]
+            );
             assert_eq!(state.library.selected, Some(2));
             assert!(state.library.status.loading);
             assert_eq!(updates.lock().unwrap().len(), notifications);
@@ -882,7 +1128,7 @@ pub(crate) mod tests {
             invalidate_artwork: true,
             result: Ok(vec![track(1), track(2)]),
         });
-        assert_eq!(state.library.tracks.len(), 2);
+        assert_eq!(state.library.track_ids.len(), 2);
         assert!(state.library.status.message.is_empty());
         state.tasks.abort_all();
         tokio::time::resume();
@@ -915,6 +1161,7 @@ pub(crate) mod tests {
             Some(AppUpdate::TrackSelected(None))
         ));
     }
+
     #[test]
     fn list_failures_are_independent_and_preserve_previous_rows() {
         let (mut state, _) = controller();
@@ -927,7 +1174,7 @@ pub(crate) mod tests {
             invalidate_artwork: true,
             result: Err("library failed".into()),
         });
-        assert_eq!(state.library.tracks, vec![track(1)]);
+        assert_eq!(state.library.project_tracks(&state.tracks), vec![track(1)]);
         assert_eq!(state.library.selected, Some(1));
         state.complete(Completed::Folders(Ok(vec![folder(3)])));
         assert_eq!(state.settings.selected_folder, Some(3));
@@ -941,6 +1188,7 @@ pub(crate) mod tests {
         assert_eq!(state.library.status.retry, None);
         assert_eq!(state.library.selected, Some(2));
     }
+
     #[test]
     fn folder_cancel_duplicate_and_selection_preserve_stored_values() {
         let (mut state, _) = controller();
@@ -973,6 +1221,7 @@ pub(crate) mod tests {
         assert!(state.settings.folders().is_empty());
         assert_eq!(state.settings.selected_folder_id(), None);
     }
+
     #[test]
     fn selected_media_has_priority_and_duplicate_requests_merge() {
         let (mut state, _) = controller();
@@ -988,6 +1237,7 @@ pub(crate) mod tests {
         state.command(AppCommand::SelectTrack(Some(3)));
         assert_eq!(state.media.queue.front(), Some(&(3, true)));
     }
+
     #[test]
     fn evicted_cover_refetch_does_not_repeat_duration() {
         let (mut state, _) = controller();
@@ -1002,6 +1252,7 @@ pub(crate) mod tests {
         state.request_media(1, true);
         assert!(state.media.queue.is_empty());
     }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn delayed_decodes_keep_all_slots_across_repeated_refreshes() {
@@ -1080,6 +1331,7 @@ pub(crate) mod tests {
         state.tasks.abort_all();
         state.session.take().unwrap().shutdown().await.unwrap();
     }
+
     #[test]
     fn stale_network_results_and_forged_acks_do_not_change_current_tracks() {
         let (mut state, updates) = controller();
@@ -1113,9 +1365,10 @@ pub(crate) mod tests {
         updates.lock().unwrap().clear();
         state.media_completed(ticket, Some(vec![3]), Some(6000), true);
         assert!(state.media.jobs.is_empty());
-        assert_eq!(state.library.tracks.first().unwrap().duration, None);
+        assert_eq!(state.track(1).unwrap().duration, None);
         assert!(updates.lock().unwrap().is_empty());
     }
+
     #[tokio::test]
     async fn failed_connection_can_retry_and_shutdown_is_idempotent() {
         let (send, mut updates) = mpsc::unbounded_channel();
@@ -1245,7 +1498,7 @@ mod benchmarks;
 
 #[cfg(test)]
 mod media_tests {
-    use super::tests::{controller, track};
+    use super::tests::{controller, queue_item, set_current_track, track};
     use super::*;
 
     fn pipeline(state: &mut Controller, audio_id: i32, serial: u64) -> MediaTicket {
@@ -1273,11 +1526,12 @@ mod media_tests {
         for duration_first in [false, true] {
             let (mut state, updates) = controller();
             state.replace_tracks(vec![track(1)], true);
-            state.player.current_track = Some(track(1));
+            set_current_track(&mut state, track(1));
             state.request_media(1, true);
             state.set_visible_media(vec![(1, true)]);
             state.upcoming.open = true;
-            state.upcoming.view.entries = vec![super::tests::queue_row(track(1), 1)].into();
+            let row = queue_item(&mut state, track(1), 1);
+            state.upcoming.entries = vec![row];
             state.set_visible_queue_media(vec![(
                 crate::models::QueueEntryId::new(1).unwrap(),
                 true,
@@ -1287,7 +1541,7 @@ mod media_tests {
             state.artwork_completed(ticket, Some(vec![1, 2, 3]));
             assert!(state.media.jobs.get(&1).unwrap().decoding);
             assert!(state.media.jobs.get(&1).unwrap().duration_pending);
-            assert_eq!(state.library.tracks.first().unwrap().duration, None);
+            assert_eq!(state.track(1).unwrap().duration, None);
             assert!(
                 matches!(updates.lock().unwrap().last(), Some(AppUpdate::Artwork { ticket: emitted, .. }) if *emitted == ticket)
             );
@@ -1332,11 +1586,11 @@ mod media_tests {
             }
             assert!(state.media.jobs.is_empty());
             assert_eq!(
-                state.player.current_track.as_ref().unwrap().duration,
+                state.player.current_track(&state.tracks).unwrap().duration,
                 Some(Duration::from_secs(42))
             );
             assert_eq!(
-                state.player.selected_track.as_ref().unwrap().duration,
+                state.player.selected_track(&state.tracks).unwrap().duration,
                 Some(Duration::from_secs(42))
             );
             state.duration_completed(ticket, Some(99_000));
@@ -1442,7 +1696,7 @@ mod media_tests {
         state.media.unavailable.insert(101);
         state.replace_tracks(vec![track(1)], false);
         assert_eq!(
-            state.library.tracks.first().unwrap().duration,
+            state.track(1).unwrap().duration,
             Some(Duration::from_secs(42))
         );
         state.playlist_action(PlaylistAction::ShowPlaylists);
@@ -1496,7 +1750,7 @@ mod media_tests {
             invalidate_artwork: true,
             result: Ok(Vec::new()),
         });
-        assert_eq!(state.library.tracks.len(), 1);
+        assert_eq!(state.library.track_ids.len(), 1);
         state.complete(Completed::Library {
             request: state.library.request,
             invalidate_artwork: true,

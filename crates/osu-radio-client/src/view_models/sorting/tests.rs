@@ -160,24 +160,21 @@ fn incoming_search_results_keep_sort_and_newer_known_dates() {
         invalidate_artwork: true,
         result: Ok(vec![track(3, "Z", "Z", Some(100))]),
     });
-    assert_eq!(ids(&state.library.tracks), [2, 1]);
+    assert_eq!(state.library.track_ids, [2, 1]);
     state.library.query = "search".into();
     state.complete(crate::controller::Completed::Library {
         request: 2,
         invalidate_artwork: true,
         result: Ok(vec![track(2, "B", "B", None), track(1, "A", "A", Some(1))]),
     });
-    assert_eq!(ids(&state.library.tracks), [1, 2]);
-    assert_eq!(
-        state.library.tracks.get(1).unwrap().last_played_at_ms,
-        Some(40)
-    );
+    assert_eq!(state.library.track_ids, [1, 2]);
+    assert_eq!(state.track(2).unwrap().last_played_at_ms, Some(40));
     state.replace_tracks(Vec::new(), true);
     state.replace_tracks(
         vec![track(1, "A", "A", None), track(2, "B", "B", None)],
         true,
     );
-    assert_eq!(ids(&state.library.tracks), [1, 2]);
+    assert_eq!(state.library.track_ids, [1, 2]);
     state.command(AppCommand::Playlist(PlaylistAction::Select(None)));
     assert_eq!(state.settings.sort, TrackSort::RecentlyPlayed);
 }
@@ -250,12 +247,12 @@ fn rapid_changes_reorder_library_keep_queue_order_and_use_current_values_for_lat
         false,
     );
     state.command(AppCommand::SelectTrack(Some(1)));
-    state.player.current_track = Some(selected);
-    state.upcoming.view.entries = vec![
-        crate::controller::tests::queue_row(unicode_track(2, "Alpha", "Zulu"), 1),
-        crate::controller::tests::queue_row(unicode_track(1, "Zulu", "Alpha"), 2),
-    ]
-    .into();
+    crate::controller::tests::set_current_track(&mut state, selected);
+    let first_q =
+        crate::controller::tests::queue_item(&mut state, unicode_track(2, "Alpha", "Zulu"), 1);
+    let second_q =
+        crate::controller::tests::queue_item(&mut state, unicode_track(1, "Zulu", "Alpha"), 2);
+    state.upcoming.entries = vec![first_q, second_q];
     let generation = state.media.generation;
     for preferences in [
         TrackNamePreferences {
@@ -279,13 +276,13 @@ fn rapid_changes_reorder_library_keep_queue_order_and_use_current_values_for_lat
         assert_eq!(state.library.selected, Some(1));
         assert_eq!(state.media.generation, generation);
         assert_eq!(
-            state.player.current_track.as_ref().unwrap().duration,
+            state.player.current_track(&state.tracks).unwrap().duration,
             Some(Duration::from_secs(42))
         );
         assert_eq!(
             state
                 .upcoming
-                .view
+                .project_view(&state.tracks)
                 .entries
                 .iter()
                 .map(|row| row.audio_source_id)
@@ -293,8 +290,11 @@ fn rapid_changes_reorder_library_keep_queue_order_and_use_current_values_for_lat
             [Some(2), Some(1)]
         );
     }
-    assert_eq!(state.library.tracks.first().unwrap().audio_source_id, 1);
-    assert_eq!(state.player.selected_track.as_ref().unwrap().title, "Alpha");
+    assert_eq!(state.library.track_ids.first().copied(), Some(1));
+    assert_eq!(
+        state.player.selected_track(&state.tracks).unwrap().title,
+        "Alpha"
+    );
     updates.lock().unwrap().clear();
     state.replace_tracks(
         vec![
@@ -303,8 +303,9 @@ fn rapid_changes_reorder_library_keep_queue_order_and_use_current_values_for_lat
         ],
         false,
     );
-    assert_eq!(state.library.tracks.first().unwrap().title, "Alpha");
-    assert_eq!(state.library.tracks.first().unwrap().artist, "演奏者");
+    let first_library = state.library.project_tracks(&state.tracks);
+    assert_eq!(first_library.first().unwrap().title, "Alpha");
+    assert_eq!(first_library.first().unwrap().artist, "演奏者");
 }
 
 #[test]

@@ -46,17 +46,14 @@ fn absolute_volumes_selection_reset_toggle_and_stale_reads() {
     state.set_global_volume(20);
     state.set_individual_volume(true);
     state.set_selected_volume(0.1);
-    state.player.current_track = Some(state.library.tracks[0].clone());
+    state.player.current_audio_id = Some(1);
     state.player.assignment = Some(assignment(1, Some(10), 1));
     assert_eq!(state.assignment_volume().to_bits(), 0.1_f32.to_bits());
     state.set_global_volume(40);
     assert_eq!(state.assignment_volume().to_bits(), 0.1_f32.to_bits());
     state.command(AppCommand::SelectTrack(Some(2)));
     state.set_selected_volume(0.3);
-    assert_eq!(
-        state.settings.track_override(2, &state.settings_input()),
-        Some(30)
-    );
+    assert_eq!(state.track_override(2), Some(30));
     assert_eq!(
         state.assignment_volume().to_bits(),
         0.1_f32.to_bits(),
@@ -64,7 +61,7 @@ fn absolute_volumes_selection_reset_toggle_and_stale_reads() {
     );
     state.set_track_volume(1, Some(99));
     assert_eq!(
-        state.settings.track_override(1, &state.settings_input()),
+        state.track_override(1),
         Some(10),
         "late slider gesture for A is rejected after selection B"
     );
@@ -77,26 +74,17 @@ fn absolute_volumes_selection_reset_toggle_and_stale_reads() {
     state.set_individual_volume(true);
     assert_eq!(state.assignment_volume().to_bits(), 0.1_f32.to_bits());
     state.replace_tracks(vec![track(1), track(2)], true);
-    assert_eq!(state.library.tracks[0].volume_percent, Some(10));
-    assert_eq!(state.library.tracks[1].volume_percent, Some(30));
+    assert_eq!(state.track(1).unwrap().volume_percent, Some(10));
+    assert_eq!(state.track(2).unwrap().volume_percent, Some(30));
     state.set_selected_volume(0.0);
-    assert_eq!(
-        state.settings.track_override(1, &state.settings_input()),
-        Some(0)
-    );
+    assert_eq!(state.track_override(1), Some(0));
     state.set_selected_volume(1.0);
-    assert_eq!(
-        state.settings.track_override(1, &state.settings_input()),
-        Some(100)
-    );
+    assert_eq!(state.track_override(1), Some(100));
     for invalid in [f32::NAN, f32::INFINITY, -0.01, 1.01] {
         state.set_selected_volume(invalid);
     }
     state.set_global_volume(101);
-    assert_eq!(
-        state.settings.track_override(1, &state.settings_input()),
-        Some(100)
-    );
+    assert_eq!(state.track_override(1), Some(100));
     assert_eq!(
         state
             .settings
@@ -109,10 +97,7 @@ fn absolute_volumes_selection_reset_toggle_and_stale_reads() {
     state.command(AppCommand::SelectTrack(None));
     state.set_selected_volume(0.5);
     assert_eq!(state.selected_volume_id(), None);
-    assert_eq!(
-        state.settings.track_override(1, &state.settings_input()),
-        Some(100)
-    );
+    assert_eq!(state.track_override(1), Some(100));
 }
 
 #[tokio::test]

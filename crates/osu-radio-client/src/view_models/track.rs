@@ -107,7 +107,7 @@ fn text(ordinary: Option<&str>, unicode: Option<&str>, unknown: &str) -> String 
     preferred_text(ordinary, unicode, false, unknown)
 }
 
-fn preferred_text(
+pub(crate) fn preferred_text(
     ordinary: Option<&str>,
     unicode: Option<&str>,
     prefer_unicode: bool,
@@ -160,6 +160,13 @@ pub fn selection_after_refresh(tracks: &[Track], selected: Option<i32>) -> Optio
     selected
         .filter(|id| tracks.iter().any(|track| track.audio_source_id == *id))
         .or_else(|| tracks.first().map(|track| track.audio_source_id))
+}
+
+#[must_use]
+pub(crate) fn selection_id_after_refresh(ids: &[i32], selected: Option<i32>) -> Option<i32> {
+    selected
+        .filter(|id| ids.contains(id))
+        .or_else(|| ids.first().copied())
 }
 
 impl From<crate::models::LibraryTrack> for Track {

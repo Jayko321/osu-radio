@@ -1,4 +1,6 @@
 use super::Track;
+use super::track::preferred_text;
+use super::track_cache::TrackCache;
 #[cfg(test)]
 use crate::controller::AppUpdate;
 use crate::models::Playlist;
@@ -50,6 +52,7 @@ impl TrackSort {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn sort_tracks(self, tracks: &mut [Track]) {
         tracks.sort_by_cached_key(|track| {
             self.key(
@@ -61,27 +64,50 @@ impl TrackSort {
         });
     }
 
-    pub(crate) fn sort_playlist(
-        self,
-        playlist: &mut Playlist,
-        tracks: &mut [super::PlaylistTrack],
-    ) {
-        tracks.sort_by_cached_key(|row| {
-            self.key(
-                &row.track.title,
-                &row.track.artist,
-                self.date(&row.track),
-                i64::from(row.item_id),
+    pub(crate) fn sort_ids(self, ids: &mut [i32], cache: &TrackCache) {
+        ids.sort_by_cached_key(|id| {
+            cache.get(*id).map_or_else(
+                || self.key("", "", None, i64::from(*id)),
+                |track| {
+                    self.key(
+                        &track.title,
+                        &track.artist,
+                        self.date(track),
+                        i64::from(*id),
+                    )
+                },
             )
         });
-        let order: std::collections::HashMap<_, _> = tracks
-            .iter()
-            .enumerate()
-            .map(|(index, row)| (row.item_id, index))
-            .collect();
-        playlist
-            .items
-            .sort_by_key(|item| order.get(&item.id).copied());
+    }
+
+    pub(crate) fn sort_playlist_items(self, playlist: &mut Playlist, cache: &TrackCache) {
+        let preferences = cache.preferences();
+        playlist.items.sort_by_cached_key(|item| {
+            let title = preferred_text(
+                item.title.as_deref(),
+                item.title_unicode.as_deref(),
+                preferences.use_unicode_titles,
+                "Unknown title",
+            );
+            let artist = preferred_text(
+                item.artist.as_deref(),
+                item.artist_unicode.as_deref(),
+                preferences.use_unicode_artists,
+                "Unknown artist",
+            );
+            let date = match self {
+                Self::RecentlyPlayed => item
+                    .beatmap_id
+                    .zip(item.beatmap_set_id)
+                    .and(item.osu_last_played_at_ms),
+                Self::RecentlyListened => item
+                    .audio_source_id
+                    .and_then(|audio_id| cache.last_played(audio_id))
+                    .or(item.last_played_at_ms),
+                _ => None,
+            };
+            self.key(&title, &artist, date, i64::from(item.id))
+        });
     }
 }
 

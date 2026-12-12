@@ -8,7 +8,7 @@ impl Controller {
             return None;
         }
         let launch = self.player.system_launch()?;
-        let track = self.player.current_track.as_ref()?;
+        let track = self.player.current_track(&self.tracks)?;
         if self.player.assignment.as_ref()?.current_audio_source_id != Some(track.audio_source_id) {
             return None;
         }
@@ -24,6 +24,7 @@ impl Controller {
 
     pub(crate) fn system_media_snapshot(&self) -> Snapshot {
         let mut snapshot = self.player.system_snapshot(
+            self.player.current_track(&self.tracks),
             self.session.is_some(),
             self.settings.playback_ready(),
             f64::from(self.assignment_volume()),
@@ -122,7 +123,7 @@ impl Controller {
             Event::SetVolume(volume) if snapshot.capabilities.set_volume => {
                 self.set_current_volume(volume);
             }
-            event => self.system_player_event(event, &snapshot),
+            event => self.system_player_event(&event, &snapshot),
         }
     }
 }

@@ -1,55 +1,67 @@
-use super::tests::{controller, queue_row, track};
+use super::tests::{controller, queue_item, set_current_track, track};
 use super::*;
 use crate::models::{
     AudioModsProfile, PlaybackAssignment, PlaybackCommand, PlaybackMode, Playlist, PlaylistItem,
 };
 use crate::playback::PlaybackParameters;
-use crate::view_models::player;
+use crate::view_models::{player, queue as queue_model};
 
 #[test]
-fn media_and_controller_resolve_duplicate_audio_from_the_same_state_owner() {
-    fn assert_title(state: &Controller, expected: Option<&str>) {
-        assert_eq!(state.track(1).map(|track| track.title.as_str()), expected);
-        let input = media::MediaInput {
-            library: &state.library,
-            playlists: &state.playlists,
-            player: &state.player,
-            upcoming: Some(&state.upcoming),
-        };
-        assert_eq!(input.track(1).map(|track| track.title.as_str()), expected);
-        assert!(state.track(999).is_none() && input.track(999).is_none());
-    }
+fn canonical_track_cache_retains_referenced_tracks_across_library_playlist_queue_and_playback() {
     let (mut state, _) = controller();
     let mut library = track(1);
     library.title = "Library".into();
     library.title_original = Some("Library".into());
     state.replace_tracks(vec![library], true);
+    assert_eq!(
+        state.track(1).map(|track| track.title.as_str()),
+        Some("Library")
+    );
+    assert!(state.track(999).is_none());
+
+    // Open playlist with items referencing audio 1 (with distinct item captions).
     state.playlists.view.visible = true;
     state.playlists.view.active_id = Some(7);
     state.install_playlist(playlist());
     state.playlist_action(PlaylistAction::SelectItem(31));
-    assert_title(&state, Some("Z"));
+    assert_eq!(
+        state
+            .player
+            .selected_track(&state.tracks)
+            .map(|t| t.title.clone()),
+        Some("Z".into())
+    );
     state.playlist_action(PlaylistAction::SelectItem(32));
-    assert_title(&state, Some("A"));
+    assert_eq!(
+        state
+            .player
+            .selected_track(&state.tracks)
+            .map(|t| t.title.clone()),
+        Some("A".into())
+    );
+    // Clearing library search retains audio 1 while playlist references it.
+    state.replace_tracks(Vec::new(), false);
+    assert!(state.track(1).is_some());
+
+    // Closing playlist while playback references audio 1 retains it.
+    set_current_track(&mut state, track(1));
+    state.playlist_action(PlaylistAction::Select(None));
     state.playlists.view.visible = false;
-    let mut current = track(1);
-    current.title = "Playing".into();
-    state.player.current_track = Some(current);
-    assert_title(&state, Some("Playing"));
-    state.player.current_track = None;
-    assert_title(&state, Some("Library"));
-    let mut queued = track(1);
-    queued.title = "Queued".into();
-    state.upcoming.view.entries = vec![queue_row(queued, 1)].into();
-    state.library.indices.insert(1, usize::MAX);
-    assert_title(&state, Some("Queued"));
-    std::sync::Arc::make_mut(&mut state.upcoming.view.entries).clear();
-    let mut selected = track(1);
-    selected.title = "Selected".into();
-    state.player.selected_track = Some(selected);
-    assert_title(&state, Some("Selected"));
-    state.player.selected_track = None;
-    assert_title(&state, None);
+    assert!(state.track(1).is_some());
+
+    // Moving playback away while queue references audio 1 retains it.
+    let queued = queue_item(&mut state, track(1), 1);
+    state.upcoming.entries = vec![queued];
+    state.player.current_audio_id = None;
+    state.prune_track_cache();
+    assert!(state.track(1).is_some());
+
+    // Once unreferenced everywhere, pruning evicts audio 1.
+    state.upcoming.entries.clear();
+    state.player.selected = None;
+    state.library.selected = None;
+    state.prune_track_cache();
+    assert!(state.track(1).is_none());
 }
 
 #[test]
@@ -62,27 +74,23 @@ fn duration_effect_updates_duplicate_rows_without_changing_selection_or_playback
         state.playlists.view.active_id = Some(7);
         state.install_playlist(playlist());
         state.playlist_action(PlaylistAction::SelectItem(31));
-        state.player.current_track = Some(track(1));
+        set_current_track(&mut state, track(1));
         state.upcoming.open = open;
-        state.upcoming.view.entries = vec![
-            queue_row(track(1), 1),
-            queue_row(track(2), 2),
-            queue_row(track(1), 3),
-        ]
-        .into();
+        let q1 = queue_item(&mut state, track(1), 1);
+        let q2 = queue_item(&mut state, track(2), 2);
+        let q3 = queue_item(&mut state, track(1), 3);
+        state.upcoming.entries = vec![q1, q2, q3];
         let playback = state.player.playback.clone();
         for duration in [Some(Duration::from_secs(42)), None] {
             updates.lock().unwrap().clear();
-            state.apply_effects(vec![workflow::Effect::DurationChanged {
-                audio_id: 1,
-                duration,
-            }]);
-            assert_eq!(state.library.tracks.first().unwrap().duration, duration);
-            assert_eq!(state.library.tracks.get(1).unwrap().duration, None);
+            state.duration_changed(1, duration);
+            let library_tracks = state.library.project_tracks(&state.tracks);
+            assert_eq!(library_tracks.first().unwrap().duration, duration);
+            assert_eq!(library_tracks.get(1).unwrap().duration, None);
             assert!(
                 state
                     .playlists
-                    .tracks
+                    .project_tracks(&state.tracks)
                     .iter()
                     .filter(|row| row.track.audio_source_id == 1)
                     .all(|row| row.track.duration == duration)
@@ -90,18 +98,18 @@ fn duration_effect_updates_duplicate_rows_without_changing_selection_or_playback
             assert!(
                 state
                     .upcoming
-                    .view
+                    .project_view(&state.tracks)
                     .entries
                     .iter()
                     .filter(|row| row.audio_source_id == Some(1))
                     .all(|row| row.track.duration == duration)
             );
             assert_eq!(
-                state.player.selected_track.as_ref().unwrap().duration,
+                state.player.selected_track(&state.tracks).unwrap().duration,
                 duration
             );
             assert_eq!(
-                state.player.current_track.as_ref().unwrap().duration,
+                state.player.current_track(&state.tracks).unwrap().duration,
                 duration
             );
             assert_eq!(state.library.selected, Some(2));
@@ -374,12 +382,12 @@ fn independent_lists_keep_search_selection_and_atomic_playlist_identity() {
     state.install_playlist(playlist());
     state.playlist_action(PlaylistAction::SelectItem(31));
     state.playlist_action(PlaylistAction::Search("playlist search".into()));
-    let rows = state.playlists.tracks.clone();
+    let rows = state.playlists.project_tracks(&state.tracks);
     updates.lock().unwrap().clear();
     state.replace_tracks(vec![track(2), track(3)], true);
     assert_eq!(state.library.selected_id(), Some(2));
     assert_eq!(state.playlists.state().selected_item_id, Some(31));
-    assert_eq!(state.playlists.tracks(), rows.as_slice());
+    assert_eq!(state.playlists.project_tracks(&state.tracks), rows);
     assert!(
         updates
             .lock()
@@ -395,12 +403,19 @@ fn independent_lists_keep_search_selection_and_atomic_playlist_identity() {
             .all(|event| !matches!(event, AppUpdate::PlaylistTracksReplaced { .. }))
     );
     state.playlist_action(PlaylistAction::ShowLibrary);
-    assert_eq!(state.player.selected_track().unwrap().audio_source_id, 2);
+    assert_eq!(
+        state
+            .player
+            .selected_track(&state.tracks)
+            .unwrap()
+            .audio_source_id,
+        2
+    );
     state.playlist_action(PlaylistAction::ShowPlaylists);
     assert!(
         state
             .player
-            .selected_track()
+            .selected_track(&state.tracks)
             .unwrap()
             .subtitle
             .contains("Easy")
@@ -473,7 +488,7 @@ fn primary_action_preserves_local_library_loading_and_playlist_assignment_rules(
     assert!(matches!(
         player.primary_action(Some(&selected), Some((7, 32))),
         Some(player::PrimaryAction::Playlist(
-            queue::PlaylistPlayback::Play(7, Some(32))
+            queue_model::PlaylistPlayback::Play(7, Some(32))
         ))
     ));
     assert!(
@@ -520,10 +535,15 @@ fn position_ticks_only_update_player_and_duplicate_audio_does_not_enable_seek() 
     state.player.assignment = Some(assignment(PlaybackMode::Playing));
     playback.playback_token = 5;
     state.worker_update(playback);
-    let presentation =
-        state
-            .player
-            .presentation(Some(32), true, true, true, AudioModsProfile::default());
+    let selected = state.player.selected_track(&state.tracks);
+    let presentation = state.player.presentation(
+        selected.as_ref(),
+        Some(32),
+        true,
+        true,
+        true,
+        AudioModsProfile::default(),
+    );
     assert!(!presentation.can_seek);
     assert!(!presentation.selected_is_playing);
     assert_eq!(presentation.position, Duration::ZERO);
@@ -599,7 +619,7 @@ async fn toggle_command_waits_for_audio_settings_and_uses_the_selected_item_iden
     state.command(AppCommand::TogglePlayback);
     assert!(matches!(
         state.player.commands.pop_front().unwrap().playlist,
-        Some(queue::PlaylistPlayback::Play(7, Some(32)))
+        Some(queue_model::PlaylistPlayback::Play(7, Some(32)))
     ));
     state.playlist_action(PlaylistAction::SelectItem(33));
     state.command(AppCommand::TogglePlayback);
@@ -641,7 +661,14 @@ fn presentation_reports_modes_and_enables_changes_only_with_connection_and_assig
     use crate::models::RepeatMode;
     let mut player = PlayerViewModel::default();
     let view = |player: &PlayerViewModel, connected| {
-        player.presentation(None, true, connected, true, AudioModsProfile::default())
+        player.presentation(
+            None,
+            None,
+            true,
+            connected,
+            true,
+            AudioModsProfile::default(),
+        )
     };
     let none = view(&player, true);
     assert!(!none.can_change_modes && !none.shuffle && none.repeat == RepeatMode::Off);
@@ -655,11 +682,11 @@ fn presentation_reports_modes_and_enables_changes_only_with_connection_and_assig
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // Covers the full presentation matrix for play/seek gating.
 fn player_presentation_gates_play_and_seek_without_borrowing_another_items_position() {
     let mut player = PlayerViewModel::default();
     let mut selected = track(1);
     selected.duration = Some(Duration::from_secs(42));
-    player.select_track(Some(selected.clone()));
     player.playback.current_audio_id = Some(1);
     player.playback.current_playlist_item_id = Some(31);
     player.playback.has_source = true;
@@ -671,6 +698,7 @@ fn player_presentation_gates_play_and_seek_without_borrowing_another_items_posit
         for loaded in [false, true] {
             for available in [false, true] {
                 let view = player.presentation(
+                    Some(&selected),
                     Some(31),
                     available,
                     connected,
@@ -697,7 +725,14 @@ fn player_presentation_gates_play_and_seek_without_borrowing_another_items_posit
             }
         }
     }
-    let other_item = player.presentation(Some(32), true, true, true, AudioModsProfile::default());
+    let other_item = player.presentation(
+        Some(&selected),
+        Some(32),
+        true,
+        true,
+        true,
+        AudioModsProfile::default(),
+    );
     assert!(!other_item.can_seek && !other_item.selected_is_playing);
     assert_eq!(
         (other_item.position, other_item.duration),
@@ -706,50 +741,91 @@ fn player_presentation_gates_play_and_seek_without_borrowing_another_items_posit
     player.playback.snapshot.duration = None;
     assert_eq!(
         player
-            .presentation(None, true, true, true, AudioModsProfile::default())
+            .presentation(
+                Some(&selected),
+                None,
+                true,
+                true,
+                true,
+                AudioModsProfile::default()
+            )
             .duration,
         Some(Duration::from_secs(42))
     );
     player.playback.snapshot.duration = Some(Duration::ZERO);
     assert!(
         !player
-            .presentation(None, true, true, true, AudioModsProfile::default())
+            .presentation(
+                Some(&selected),
+                None,
+                true,
+                true,
+                true,
+                AudioModsProfile::default()
+            )
             .can_seek
     );
     player.playback.snapshot.duration = Some(Duration::from_secs(60));
     player.playback.has_source = false;
     assert!(
         !player
-            .presentation(None, true, true, true, AudioModsProfile::default())
+            .presentation(
+                Some(&selected),
+                None,
+                true,
+                true,
+                true,
+                AudioModsProfile::default()
+            )
             .can_seek
     );
     player.playback.loading_audio_id = Some(1);
     assert_eq!(
         player
-            .presentation(None, true, true, true, AudioModsProfile::default())
+            .presentation(
+                Some(&selected),
+                None,
+                true,
+                true,
+                true,
+                AudioModsProfile::default()
+            )
             .message,
         "Loading audio…"
     );
     player.playback.error = Some("decoder failed".into());
     assert_eq!(
         player
-            .presentation(None, true, true, true, AudioModsProfile::default())
+            .presentation(
+                Some(&selected),
+                None,
+                true,
+                true,
+                true,
+                AudioModsProfile::default()
+            )
             .message,
         "decoder failed"
     );
-    player.select_track(Some(track(-1)));
+    let unavailable = track(-1);
     assert!(
         !player
-            .presentation(None, true, true, true, AudioModsProfile::default())
+            .presentation(
+                Some(&unavailable),
+                None,
+                true,
+                true,
+                true,
+                AudioModsProfile::default()
+            )
             .can_play
     );
-    player.select_track(None);
     assert!(
         !player
-            .presentation(None, true, true, true, AudioModsProfile::default())
+            .presentation(None, None, true, true, true, AudioModsProfile::default())
             .can_play
     );
-    assert!(player.selected_track().is_none());
+    assert!(player.selected.is_none());
 }
 
 #[test]
@@ -772,30 +848,13 @@ fn seek_effect_keeps_the_launch_token_and_rejects_a_different_duplicate_audio_it
             state.playlists.view.selected_item_id = selected_item;
         }
         state.player.assignment = assigned.then(|| assignment(PlaybackMode::Playing));
-        let input = player::PlayerInput {
-            library: &state.library,
-            playlists: &state.playlists,
-            settings: &state.settings,
-            media: &state.media,
-            assignment_sender: &state.assignment_sender,
-        };
-        let mut work = workflow::Workflow {
-            api: None,
-            tasks: &mut state.tasks,
-            cancel: &state.cancel,
-            effects: Vec::new(),
-        };
-        state
-            .player
-            .seek_selected(Duration::from_secs(17), &input, &mut work);
+        let command = state.seek_selected_command(Duration::from_secs(17));
         if let Some((id, token)) = expected {
-            assert!(
-                matches!(work.effects.as_slice(), [workflow::Effect::PlayerCommand(crate::playback::Command::Seek {
-                expected_id: Some(actual), playback_token, position,
-            })] if *actual == id && *playback_token == token && *position == Duration::from_secs(17))
-            );
+            assert!(matches!(command, Some(crate::playback::Command::Seek {
+                    expected_id: Some(actual), playback_token, position,
+                }) if actual == id && playback_token == token && position == Duration::from_secs(17)));
         } else {
-            assert!(work.effects.is_empty());
+            assert!(command.is_none());
         }
         assert!(state.playback.is_none());
     }
@@ -841,10 +900,10 @@ fn offline_transport_commands_report_errors_without_queuing_or_opening_a_worker(
         assert!(state.player.commands.is_empty() && state.playback.is_none());
         if append {
             assert_eq!(
-                state.upcoming.view.operation_error.as_deref(),
+                state.upcoming.operation_error.as_deref(),
                 Some("Connect to the server to queue a playlist.")
             );
-            assert!(!state.upcoming.view.busy);
+            assert!(!state.upcoming.busy);
             continue;
         }
         assert!(
@@ -932,13 +991,7 @@ async fn mode_switch_resends_the_current_launchs_own_profile_without_restarting_
     sounding.mods = Some(mods(Dt, 120, true));
     state.player.assignment = Some(sounding);
     // B's stored profile differs, but it is the selection and not the sounding launch.
-    state
-        .library
-        .tracks
-        .iter_mut()
-        .find(|t| t.audio_source_id == 2)
-        .unwrap()
-        .mods = Some(mods(Ht, 75, false));
+    state.tracks.set_mods(2, Some(mods(Ht, 75, false)));
     state.command(AppCommand::SelectTrack(Some(2)));
     let (sender, mut snapshots) = mpsc::unbounded_channel();
     let (worker, _downloads) = crate::playback::Worker::spawn_fake(Arc::new(move |state| {
@@ -973,14 +1026,20 @@ fn presentation_time_follows_actual_speed_and_the_selected_tracks_own_profile() 
     let mut player = PlayerViewModel::default();
     let mut selected = track(1);
     selected.duration = Some(Duration::from_secs(240));
-    player.select_track(Some(selected.clone()));
     player.playback.current_audio_id = Some(1);
     player.playback.has_source = true;
     player.playback.snapshot.state = crate::playback::PlayerState::Playing;
     player.playback.snapshot.position = Duration::from_secs(90);
     player.playback.snapshot.duration = Some(Duration::from_secs(240));
     player.playback.snapshot.parameters.speed = 1.5;
-    let view = player.presentation(None, true, true, true, AudioModsProfile::default());
+    let view = player.presentation(
+        Some(&selected),
+        None,
+        true,
+        true,
+        true,
+        AudioModsProfile::default(),
+    );
     assert_eq!(
         (
             view.position,
@@ -998,7 +1057,14 @@ fn presentation_time_follows_actual_speed_and_the_selected_tracks_own_profile() 
     // The source place is kept across a speed change; only its presentation moves.
     for (speed, position, duration) in [(1.0, 90, 240), (1.2, 75, 200), (0.75, 120, 320)] {
         player.playback.snapshot.parameters.speed = speed;
-        let view = player.presentation(None, true, true, true, AudioModsProfile::default());
+        let view = player.presentation(
+            Some(&selected),
+            None,
+            true,
+            true,
+            true,
+            AudioModsProfile::default(),
+        );
         assert_eq!(
             (view.position, view.duration),
             (
@@ -1010,6 +1076,7 @@ fn presentation_time_follows_actual_speed_and_the_selected_tracks_own_profile() 
     // Selected B with another speed: its own profile scales its duration; unknown stays unknown.
     player.playback.current_audio_id = Some(9);
     let view = player.presentation(
+        Some(&selected),
         None,
         true,
         true,
@@ -1026,8 +1093,8 @@ fn presentation_time_follows_actual_speed_and_the_selected_tracks_own_profile() 
         (Duration::ZERO, None, Some(Duration::from_secs(160)), 150)
     );
     selected.duration = None;
-    player.select_track(Some(selected));
     let view = player.presentation(
+        Some(&selected),
         None,
         true,
         true,
@@ -1046,29 +1113,12 @@ fn ui_seek_converts_once_while_system_seek_stays_in_source_time() {
     assigned.current_entry_id = crate::models::QueueEntryId::new(1).ok();
     state.player.assignment = Some(assigned);
     state.player.playback.snapshot.parameters.speed = 1.5;
-    let input = player::PlayerInput {
-        library: &state.library,
-        playlists: &state.playlists,
-        settings: &state.settings,
-        media: &state.media,
-        assignment_sender: &state.assignment_sender,
-    };
-    let mut work = workflow::Workflow {
-        api: None,
-        tasks: &mut state.tasks,
-        cancel: &state.cancel,
-        effects: Vec::new(),
-    };
-    state
-        .player
-        .seek_selected(Duration::from_secs(60), &input, &mut work);
     assert!(matches!(
-        work.effects.as_slice(),
-        [workflow::Effect::PlayerCommand(crate::playback::Command::Seek { position, .. })]
-            if *position == Duration::from_secs(90)
+        state.seek_selected_command(Duration::from_secs(60)),
+        Some(crate::playback::Command::Seek { position, .. })
+            if position == Duration::from_secs(90)
     ));
     // An external seek already carries source time and bypasses the UI conversion.
-    work.effects.clear();
     let launch = state.player.system_launch().unwrap();
     let snapshot = osu_radio_media_controls::Snapshot {
         launch: Some(launch),
@@ -1080,19 +1130,10 @@ fn ui_seek_converts_once_while_system_seek_stays_in_source_time() {
         },
         ..Default::default()
     };
-    state.player.system_event(
-        osu_radio_media_controls::Event::SeekAbsolute {
-            launch,
-            position: Duration::from_secs(60),
-        },
-        &snapshot,
-        &input,
-        &mut work,
-    );
     assert!(matches!(
-        work.effects.as_slice(),
-        [workflow::Effect::PlayerCommand(crate::playback::Command::Seek { position, .. })]
-            if *position == Duration::from_secs(60)
+        state.system_seek_command(launch, Duration::from_secs(60), &snapshot),
+        Some(crate::playback::Command::Seek { position, .. })
+            if position == Duration::from_secs(60)
     ));
 }
 
@@ -1161,10 +1202,9 @@ fn mute_is_session_player_state_apart_from_every_volume_setting() {
 fn hidden_ui_keeps_owners_and_resumes_latest_snapshots() {
     let (mut state, updates) = controller();
     state.replace_tracks(vec![track(1)], true);
-    state.upcoming.view.entries = vec![queue_row(track(1), 1)].into();
-    let snapshot = state.upcoming.view.clone();
-    state.upcoming.view.busy = true;
-    assert!(Arc::ptr_eq(&snapshot.entries, &state.upcoming.view.entries));
+    let item = queue_item(&mut state, track(1), 1);
+    state.upcoming.entries = vec![item];
+    state.upcoming.busy = true;
     state.set_ui_visible(false);
     updates.lock().unwrap().clear();
     state.replace_tracks(vec![track(2)], false);
@@ -1216,14 +1256,8 @@ fn hiding_keeps_system_demand_and_discard_releases_decoder_without_poisoning_cov
     // No native adapter in this fixture; supply its current artwork demand explicitly.
     state.media.sync_system_artwork(Some((1, key)));
     assert!(state.media.jobs.contains_key(&ticket.serial));
-    let input = media::MediaInput {
-        library: &state.library,
-        playlists: &state.playlists,
-        player: &state.player,
-        upcoming: Some(&state.upcoming),
-    };
-    assert!(state.media.media_wanted(1, &input));
-    assert!(!state.media.media_wanted(2, &input));
+    assert!(state.media_wanted(1));
+    assert!(!state.media_wanted(2));
     assert!(state.media.system_artwork(Some((1, key))).is_some());
     state.command(AppCommand::MediaDiscarded(ticket));
     assert!(state.media.jobs.is_empty());

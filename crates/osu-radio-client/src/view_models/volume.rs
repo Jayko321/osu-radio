@@ -19,6 +19,18 @@ pub struct AudioSettingsState {
 
 pub(crate) type Change = SettingsChange<AudioSettings, u8>;
 
+pub(crate) fn volume_to_percent(volume: f64) -> Option<u8> {
+    if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
+        return None;
+    }
+    #[allow(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )] // Validated finite 0..=1, rounded to 0..=100.
+    Some((volume * 100.0).round() as u8)
+}
+
 #[derive(Default)]
 pub(crate) struct VolumeWork {
     pub settings: Option<AudioSettings>,

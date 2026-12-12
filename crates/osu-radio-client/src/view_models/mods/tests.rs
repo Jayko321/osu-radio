@@ -1,10 +1,12 @@
 use super::*;
 use crate::controller::{
-    AppCommand, Controller,
+    AppCommand, AppUpdate, Completed, Controller,
     tests::{controller, track},
 };
+use crate::models::PlaybackAssignment;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::time::Instant;
 
 type Updates = Arc<Mutex<Vec<AppUpdate>>>;
 fn latest(updates: &Updates) -> AudioModsState {

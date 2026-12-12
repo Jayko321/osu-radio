@@ -1,14 +1,12 @@
-use super::Track;
-use crate::controller::workflow::{Effect, Workflow};
-use crate::controller::{AppUpdate, Completed};
-use crate::describe;
+//! Queue view state: stores lightweight row refs/fallbacks and projects `QueueView` from `TrackCache`.
+use super::track_cache::queue_entry_metadata;
+use super::{Track, TrackCache, TrackMetadata};
 #[cfg(test)]
 use crate::models::{PlaybackAssignment, PlaybackMode};
 use crate::models::{
     PlaybackCommand, QueueAvailability, QueueEntry, QueueEntryId, QueueItemRef, QueuePlacement,
 };
 use std::sync::Arc;
-use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueueRow {
@@ -19,39 +17,19 @@ pub struct QueueRow {
     pub availability: QueueAvailability,
     pub track: Track,
 }
+
 impl From<QueueEntry> for QueueRow {
     fn from(entry: QueueEntry) -> Self {
-        let track = Track::from(crate::models::LibraryTrack {
+        let metadata = queue_entry_metadata(&entry);
+        let track = Track {
             audio_source_id: entry.audio_source_id.unwrap_or(-1),
-            title: entry.title,
-            title_unicode: entry.title_unicode,
-            artist: entry.artist,
-            artist_unicode: entry.artist_unicode,
-            cover_beatmap_id: entry.cover_beatmap_id,
             last_played_at_ms: entry.last_played_at_ms,
             volume_percent: entry.volume_percent,
             mods: entry.mods,
-            difficulties: entry
-                .beatmap_id
-                .zip(entry.beatmap_set_id)
-                .map(
-                    |(beatmap_id, beatmap_set_id)| crate::models::TrackDifficulty {
-                        osu_last_played_at_ms: None,
-                        beatmap_id,
-                        beatmap_set_id,
-                        beatmap_set_online_id: None,
-                        difficulty_name: entry.difficulty_name.clone(),
-                        set_has_multiple_audio_sources: false,
-                    },
-                )
-                .into_iter()
-                .collect(),
-        });
-        let mut track = track;
-        if let Some(name) = entry.difficulty_name.filter(|name| !name.trim().is_empty()) {
-            track.subtitle_suffix = format!(" | {name}");
-            track.apply_name_preferences(crate::TrackNamePreferences::default());
-        }
+            cover_beatmap_id: entry.cover_beatmap_id,
+            duration: None,
+            metadata,
+        };
         Self {
             id: entry.id,
             position: entry.position,
@@ -62,6 +40,95 @@ impl From<QueueEntry> for QueueRow {
         }
     }
 }
+
+/// Lightweight per-row identity and fallback context stored inside `QueueViewModel`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QueueItem {
+    pub(crate) id: QueueEntryId,
+    pub(crate) position: usize,
+    pub(crate) audio_source_id: Option<i32>,
+    pub(crate) playlist_item_id: Option<i32>,
+    pub(crate) availability: QueueAvailability,
+    pub(crate) difficulty_name: Option<String>,
+    pub(crate) cover_beatmap_id: Option<i32>,
+    /// Preserved metadata for unavailable entries (or rows whose audio ID is absent from `TrackCache`).
+    pub(crate) fallback: Option<Arc<TrackMetadata>>,
+}
+
+impl QueueItem {
+    pub(crate) fn from_entry(entry: &QueueEntry) -> Self {
+        let fallback = entry
+            .audio_source_id
+            .is_none()
+            .then(|| queue_entry_metadata(entry));
+        Self {
+            id: entry.id,
+            position: entry.position,
+            audio_source_id: entry.audio_source_id,
+            playlist_item_id: entry.playlist_item_id,
+            availability: entry.availability,
+            difficulty_name: entry.difficulty_name.clone(),
+            cover_beatmap_id: entry.cover_beatmap_id,
+            fallback,
+        }
+    }
+
+    pub(crate) fn project(&self, cache: &TrackCache) -> QueueRow {
+        let track = if let Some(audio_id) = self.audio_source_id
+            && let Some(cached) = cache.get(audio_id)
+        {
+            let mut track = cached.clone();
+            if track.cover_beatmap_id.is_none() {
+                track.cover_beatmap_id = self.cover_beatmap_id;
+            }
+            if let Some(name) = self
+                .difficulty_name
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+            {
+                let suffix = format!(" | {name}");
+                if track.subtitle_suffix != suffix {
+                    track.subtitle_suffix = suffix;
+                    track.subtitle = format!("{}{}", track.artist, track.subtitle_suffix);
+                }
+            }
+            track
+        } else {
+            let mut track = Track {
+                audio_source_id: self.audio_source_id.unwrap_or(-1),
+                last_played_at_ms: None,
+                volume_percent: None,
+                mods: None,
+                cover_beatmap_id: self.cover_beatmap_id,
+                duration: None,
+                metadata: self.fallback.clone().unwrap_or_else(|| {
+                    Arc::new(TrackMetadata {
+                        title: "Unknown title".into(),
+                        artist: "Unknown artist".into(),
+                        subtitle: "Unknown artist".into(),
+                        title_original: None,
+                        title_unicode: None,
+                        artist_original: None,
+                        artist_unicode: None,
+                        subtitle_suffix: String::new(),
+                        difficulties: Vec::new(),
+                    })
+                }),
+            };
+            track.apply_name_preferences(cache.preferences());
+            track
+        };
+        QueueRow {
+            id: self.id,
+            position: self.position,
+            audio_source_id: self.audio_source_id,
+            playlist_item_id: self.playlist_item_id,
+            availability: self.availability,
+            track,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QueueAction {
     Refresh,
@@ -78,6 +145,7 @@ pub enum QueueAction {
         placement: QueuePlacement,
     },
 }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QueueView {
     pub entries: Arc<Vec<QueueRow>>,
@@ -92,6 +160,7 @@ pub struct QueueView {
     pub message: String,
     pub operation_error: Option<String>,
 }
+
 impl Default for QueueView {
     fn default() -> Self {
         Self {
@@ -109,6 +178,7 @@ impl Default for QueueView {
         }
     }
 }
+
 impl QueueView {
     /// Compatibility projection for the pre-T08 panel. Never feed history to its Repeater.
     pub fn upcoming(&self) -> impl Iterator<Item = &QueueRow> {
@@ -119,12 +189,67 @@ impl QueueView {
     }
 }
 
-#[derive(Default)]
+#[allow(clippy::struct_excessive_bools)] // Independent panel visibility, check, load, and mutation flags.
 pub struct QueueViewModel {
-    pub(crate) view: QueueView,
+    pub(crate) entries: Vec<QueueItem>,
+    pub(crate) current_entry_id: Option<QueueEntryId>,
+    pub(crate) history_len: usize,
+    pub(crate) mode: crate::models::PlaybackMode,
+    pub(crate) waiting_for_check: bool,
+    pub(crate) revision: u64,
+    pub(crate) playback_token: u64,
+    pub(crate) loading: bool,
+    pub(crate) busy: bool,
+    pub(crate) message: String,
+    pub(crate) operation_error: Option<String>,
     pub(crate) open: bool,
     pub(crate) request: u64,
     pub(crate) task: Option<tokio::task::AbortHandle>,
+}
+
+impl Default for QueueViewModel {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            current_entry_id: None,
+            history_len: 0,
+            mode: crate::models::PlaybackMode::Stopped,
+            waiting_for_check: false,
+            revision: 0,
+            playback_token: 0,
+            loading: false,
+            busy: false,
+            message: String::new(),
+            operation_error: None,
+            open: false,
+            request: 0,
+            task: None,
+        }
+    }
+}
+
+impl QueueViewModel {
+    #[must_use]
+    pub(crate) fn project_view(&self, cache: &TrackCache) -> QueueView {
+        QueueView {
+            entries: Arc::new(
+                self.entries
+                    .iter()
+                    .map(|item| item.project(cache))
+                    .collect(),
+            ),
+            current_entry_id: self.current_entry_id,
+            history_len: self.history_len,
+            mode: self.mode,
+            waiting_for_check: self.waiting_for_check,
+            revision: self.revision,
+            playback_token: self.playback_token,
+            loading: self.loading,
+            busy: self.busy,
+            message: self.message.clone(),
+            operation_error: self.operation_error.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -140,6 +265,7 @@ pub(crate) struct PendingPlayback {
     pub(crate) queue: Option<QueueAction>,
     pub(crate) expected_token: Option<u64>,
 }
+
 impl PendingPlayback {
     pub(crate) const fn command(command: PlaybackCommand) -> Self {
         Self {
@@ -149,6 +275,7 @@ impl PendingPlayback {
             expected_token: None,
         }
     }
+
     pub(crate) const fn token_bound(command: PlaybackCommand, token: u64) -> Self {
         Self {
             command,
@@ -157,6 +284,7 @@ impl PendingPlayback {
             expected_token: Some(token),
         }
     }
+
     pub(crate) const fn playlist(playlist: PlaylistPlayback) -> Self {
         Self {
             command: PlaybackCommand::Play {
@@ -167,6 +295,7 @@ impl PendingPlayback {
             expected_token: None,
         }
     }
+
     pub(crate) const fn queue(action: QueueAction) -> Self {
         Self {
             command: PlaybackCommand::Play {
@@ -180,172 +309,8 @@ impl PendingPlayback {
 }
 
 #[cfg(test)]
-mod tests;
-
-impl QueueViewModel {
-    pub(crate) fn emit_queue(&self, work: &mut Workflow<'_>) {
-        work.emit(AppUpdate::Queue(self.view.clone()));
-    }
-    pub(crate) fn set_queue_visible(
-        &mut self,
-        visible: bool,
-        input: &QueueInput<'_>,
-        work: &mut Workflow<'_>,
-    ) {
-        self.open = visible;
-        if visible {
-            self.refresh_queue(input, work);
-        } else {
-            self.view.loading = false;
-            work.effect(Effect::QueueClosed);
-            self.request = self.request.wrapping_add(1);
-            if let Some(task) = self.task.take() {
-                task.abort();
-            }
-            work.effect(Effect::ReconcileMedia);
-        }
-    }
-    pub(crate) fn refresh_queue(&mut self, _input: &QueueInput<'_>, work: &mut Workflow<'_>) {
-        if !self.open {
-            return;
-        }
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
-        self.request = self.request.wrapping_add(1);
-        let request = self.request;
-        let Some(api) = work.api.clone() else {
-            self.view.loading = false;
-            self.view.message = "Connect to the server to view the queue.".into();
-            self.emit_queue(work);
-            return;
-        };
-        self.view.loading = true;
-        self.view.message.clear();
-        self.emit_queue(work);
-        self.task = Some(work.task(async move {
-            Completed::Queue {
-                request,
-                result: api.queue().await.map_err(|error| describe(&error)),
-            }
-        }));
-    }
-    pub(crate) fn queue_loaded(
-        &mut self,
-        request: u64,
-        result: Result<crate::models::QueueState, String>,
-        input: &QueueInput<'_>,
-        work: &mut Workflow<'_>,
-    ) {
-        if request != self.request || !self.open {
-            return;
-        }
-        self.task = None;
-        self.view.loading = false;
-        match result {
-            Ok(queue) => {
-                if input
-                    .selection
-                    .player
-                    .assignment
-                    .as_ref()
-                    .is_some_and(|state| state.revision > queue.revision)
-                {
-                    self.refresh_queue(input, work);
-                    return;
-                }
-                self.view.current_entry_id = queue.current_entry_id;
-                self.view.history_len = queue.history_len;
-                self.view.mode = queue.mode;
-                self.view.waiting_for_check = queue.waiting_for_check;
-                self.view.revision = queue.revision;
-                self.view.playback_token = queue.playback_token;
-                self.view.entries = queue
-                    .entries
-                    .into_iter()
-                    .map(|entry| {
-                        let mut row = QueueRow::from(entry);
-                        row.track.apply_name_preferences(input.preferences);
-                        row.track.duration =
-                            row.audio_source_id.and_then(|id| {
-                                input.durations.get(&id).copied().flatten().or_else(|| {
-                                    input.selection.track(id).and_then(|old| old.duration)
-                                })
-                            });
-                        row
-                    })
-                    .collect::<Vec<_>>()
-                    .into();
-                self.view.message.clear();
-            }
-            Err(error) => {
-                self.view.message = error;
-            }
-        }
-        work.effect(Effect::ReconcileMedia);
-        self.emit_queue(work);
-    }
-    #[must_use]
-    pub const fn state(&self) -> &QueueView {
-        &self.view
-    }
-    pub(crate) fn apply_preferences(&mut self, preferences: crate::TrackNamePreferences) {
-        for track in Arc::make_mut(&mut self.view.entries)
-            .iter_mut()
-            .map(|row| &mut row.track)
-        {
-            track.apply_name_preferences(preferences);
-        }
-    }
-    pub(crate) fn set_duration(&mut self, audio_id: i32, duration: Option<Duration>) {
-        for track in Arc::make_mut(&mut self.view.entries)
-            .iter_mut()
-            .map(|row| &mut row.track)
-        {
-            if track.audio_source_id == audio_id {
-                track.duration = duration;
-            }
-        }
-    }
-    pub(crate) fn operation_status(
-        &mut self,
-        busy: bool,
-        error: Option<String>,
-        _input: &QueueInput<'_>,
-        work: &mut Workflow<'_>,
-    ) {
-        self.view.busy = busy;
-        self.view.operation_error = error;
-        self.emit_queue(work);
-    }
-    pub(crate) fn action(
-        &mut self,
-        action: QueueAction,
-        input: &QueueInput<'_>,
-        work: &mut Workflow<'_>,
-    ) {
-        if action == QueueAction::Refresh {
-            self.refresh_queue(input, work);
-            return;
-        }
-        if work.api.is_none() {
-            self.view.operation_error = Some("Connect to the server to change the queue.".into());
-        } else {
-            self.view.busy = true;
-            self.view.operation_error = None;
-            work.effect(Effect::QueueAction(action));
-        }
-        self.emit_queue(work);
-    }
-}
-
-pub(crate) struct QueueInput<'a> {
-    pub(crate) selection: crate::controller::media::MediaInput<'a>,
-    pub(crate) preferences: crate::TrackNamePreferences,
-    pub(crate) durations: &'a std::collections::HashMap<i32, Option<Duration>>,
-}
-
-#[cfg(test)]
 mod t07_tests;
 #[cfg(test)]
 mod t09_tests;
+#[cfg(test)]
+mod tests;
