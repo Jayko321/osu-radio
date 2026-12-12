@@ -1,4 +1,6 @@
 use super::beatmap_sets::LibraryQuery;
+#[cfg(feature = "docs")]
+use super::beatmap_sets::SEARCH_QUERY_DESCRIPTION;
 use crate::{error::ApiError, state::AppState};
 use axum::{
     Json,
@@ -64,7 +66,7 @@ impl From<radio_services::LibraryTrack> for TrackResponse {
 #[cfg_attr(feature = "docs", utoipa::path(
     get, path = "/api/tracks", tag = "tracks",
     description = "One row per global audio source, in library order, with every related difficulty. Metadata comes from the lowest beatmap ID; cover from the lowest ID with a stored reference.",
-    params(("q" = Option<String>, Query, description = "Case-insensitive text search: words, artist/title/creator/author/mapper/diff/source/tag conditions with =, :, != or !:, quoted phrases and quoted exact values ending in !; bpm/star/stars/sr/length accept numeric comparisons; length accepts seconds, m:ss, h:mm:ss, ms/s/m/h. status accepts =, :, !=, !: and ranked/approved/qualified/loved/pending/wip/graveyard/locallymodified/none (comma means OR; negative excludes any matching difficulty); ranked/submitted/created and lastplayed accept =, !=, <, <=, >, >= and : aliases. Dates use UTC year, year-month or year-month-day with -, / or .; equality covers the period. played accepts true/false, yes/no, 1/0 with =, :, !=, !:. lastplayed compares age in s/m/h/d/w (default days), using latest imported osu! play date; unknown dates never match numeric comparisons. Conditions combine with AND; invalid fragments remain literal. A single positive free number also matches online set ID. Blank returns all.")),
+    params(("q" = Option<String>, Query, description = SEARCH_QUERY_DESCRIPTION)),
     responses((status = OK, body = Vec<TrackResponse>), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))
 ))]
 pub(crate) async fn list_tracks(
@@ -86,8 +88,8 @@ pub(crate) async fn list_tracks(
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
-    use crate::test_support::{beatmap_set, state_with};
-    use osu_radio_client::{ApiClient, Track, view_models::library_tracks};
+    use crate::test_support::{TestServer, beatmap_set, state_with};
+    use osu_radio_client::{Track, view_models::library_tracks};
 
     #[test]
     fn response_fields_preserve_unicode_dates_volume_nulls_and_difficulty_identity() {
@@ -179,13 +181,7 @@ mod tests {
         first.files.extend(separate.files);
         first.beatmaps.extend(separate.beatmaps);
         let state = state_with(&[first, beatmap_set(3, "/shared.mp3")]).await;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api = ApiClient::new(format!("http://{}", listener.local_addr().unwrap())).unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, crate::routes::router(state))
-                .await
-                .unwrap();
-        });
+        let server = TestServer::start(state).await;
         for query in [
             "",
             "rock",
@@ -194,8 +190,8 @@ mod tests {
             "missing",
             r#"title="曲" artist!=no tag:a+b%_&?# bpm>=180 bpm<181"#,
         ] {
-            let old = api.search_beatmap_sets(query).await.unwrap();
-            let new = api.search_tracks(query).await.unwrap();
+            let old = server.api.search_beatmap_sets(query).await.unwrap();
+            let new = server.api.search_tracks(query).await.unwrap();
             let tracks: Vec<_> = new.into_iter().map(Track::from).collect();
             assert_eq!(tracks, library_tracks(&old), "{query}");
             if query.starts_with("title=") {
@@ -214,8 +210,7 @@ mod tests {
                 );
             }
         }
-        server.abort();
-        let _ = server.await;
+        server.shutdown().await;
     }
 
     #[tokio::test]

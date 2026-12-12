@@ -522,13 +522,13 @@ pub(crate) async fn events(State(state): State<AppState>) -> Result<Response, Ap
             .await?;
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.tick().await;
+    let last_revision = initial.revision;
     let stream = futures_util::stream::unfold(
-        (state, changes, heartbeat, Some(initial), None),
+        (state, changes, heartbeat, Some(initial), last_revision),
         |(state, mut changes, mut heartbeat, initial, mut last_revision)| async move {
             if let Some(initial) = initial {
-                last_revision = Some(initial.revision);
                 return Some((
-                    encode_assignment(&initial),
+                    super::ndjson_line(&initial),
                     (state, changes, heartbeat, None, last_revision),
                 ));
             }
@@ -549,37 +549,30 @@ pub(crate) async fn events(State(state): State<AppState>) -> Result<Response, Ap
                         return None;
                     }
                 };
-                if last_revision.is_some_and(|last| revision <= last) {
-                    if heartbeat_tick {
-                        return Some((
-                            Ok("\n".to_owned()),
-                            (state, changes, heartbeat, None, last_revision),
-                        ));
-                    }
-                    continue;
-                }
-                let assignment = match state.services().queue().playback().await {
-                    Ok(assignment) => assignment,
-                    Err(error) => {
-                        eprintln!("Playback stream failed: {error:#}");
-                        return None;
-                    }
-                };
-                if last_revision.is_none_or(|revision| assignment.revision > revision) {
-                    state.publish_playback(assignment.revision);
-                    last_revision = Some(assignment.revision);
-                    let response = match PlaybackResponse::from_assignment(&state, assignment).await
-                    {
-                        Ok(response) => response,
+                if revision > last_revision {
+                    let assignment = match state.services().queue().playback().await {
+                        Ok(assignment) => assignment,
                         Err(error) => {
-                            eprintln!("Playback stream failed: {error:?}");
+                            eprintln!("Playback stream failed: {error:#}");
                             return None;
                         }
                     };
-                    return Some((
-                        encode_assignment(&response),
-                        (state, changes, heartbeat, None, last_revision),
-                    ));
+                    if assignment.revision > last_revision {
+                        state.publish_playback(assignment.revision);
+                        last_revision = assignment.revision;
+                        let response =
+                            match PlaybackResponse::from_assignment(&state, assignment).await {
+                                Ok(response) => response,
+                                Err(error) => {
+                                    eprintln!("Playback stream failed: {error:?}");
+                                    return None;
+                                }
+                            };
+                        return Some((
+                            super::ndjson_line(&response),
+                            (state, changes, heartbeat, None, last_revision),
+                        ));
+                    }
                 }
                 if heartbeat_tick {
                     return Some((
@@ -600,13 +593,6 @@ pub(crate) async fn events(State(state): State<AppState>) -> Result<Response, Ap
         Body::from_stream(stream),
     )
         .into_response())
-}
-
-fn encode_assignment(response: &PlaybackResponse) -> Result<String, serde_json::Error> {
-    serde_json::to_string(response).map(|mut json| {
-        json.push('\n');
-        json
-    })
 }
 
 #[cfg(all(test, feature = "sqlite"))]

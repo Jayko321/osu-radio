@@ -1,4 +1,4 @@
-use super::user_data::{OsuFolderResponse, registration_error};
+use super::user_data::{OsuFolderResponse, registration_error, unknown_folder};
 use crate::{error::ApiError, state::AppState};
 use axum::{
     Json,
@@ -95,11 +95,7 @@ pub(crate) async fn discover(
             (DiscoveryEvent::Complete, None)
         };
         // All fields are strings/integers; serialization cannot fail for this event.
-        let chunk = serde_json::to_string(&event).map(|mut json| {
-            json.push('\n');
-            json
-        });
-        Some((chunk, next))
+        Some((super::ndjson_line(&event), next))
     });
     Ok((
         [(header::CONTENT_TYPE, "application/x-ndjson")],
@@ -156,9 +152,7 @@ pub(crate) async fn reimport(
         .reimport_folder(id)
         .await
         .map_err(registration_error)?
-        .ok_or_else(|| {
-            ApiError::not_found(format!("No osu! folder is registered with id {id}."))
-        })?;
+        .ok_or_else(|| unknown_folder(id))?;
     state.wake_queue_checks();
     Ok(Json(folder.into()))
 }

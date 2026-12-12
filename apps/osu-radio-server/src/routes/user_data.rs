@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use radio_services::model::OsuInstallation;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 use crate::{error::ApiError, state::AppState};
 
@@ -47,7 +47,7 @@ pub(crate) struct RegisterOsuFolderRequest {
 pub(crate) struct UpdateOsuFolderRequest {
     /// Absent leaves the label alone; an explicit `null` clears it.
     #[allow(clippy::option_option)]
-    #[serde(default, deserialize_with = "deserialize_present_field")]
+    #[serde(default, deserialize_with = "super::deserialize_present")]
     #[cfg_attr(feature = "docs", schema(value_type = Option<String>, nullable = true))]
     pub(crate) label: Option<Option<String>>,
     #[serde(default)]
@@ -98,16 +98,6 @@ pub(super) fn registration_error(error: RegisterFolderError) -> ApiError {
         )),
         RegisterFolderError::Failed(error) => ApiError::from(error),
     }
-}
-
-/// Distinguishes an absent JSON field from one explicitly set to `null`, which plain
-/// `Option<Option<T>>` collapses into the same value.
-fn deserialize_present_field<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    T: Deserialize<'de>,
-    D: Deserializer<'de>,
-{
-    T::deserialize(deserializer).map(Some)
 }
 
 #[cfg_attr(
@@ -224,10 +214,8 @@ pub(crate) async fn update_osu_folder(
         )
         .await?;
 
-    updated.map_or_else(
-        || Err(unknown_folder(id)),
-        |folder| Ok(Json(OsuFolderResponse::from(folder))),
-    )
+    let folder = updated.ok_or_else(|| unknown_folder(id))?;
+    Ok(Json(folder.into()))
 }
 
 #[cfg_attr(
@@ -259,7 +247,7 @@ pub(crate) async fn remove_osu_folder(
     }
 }
 
-fn unknown_folder(id: i32) -> ApiError {
+pub(super) fn unknown_folder(id: i32) -> ApiError {
     ApiError::not_found(format!("No osu! folder is registered with id {id}."))
 }
 

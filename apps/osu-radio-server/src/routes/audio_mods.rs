@@ -83,19 +83,19 @@ impl From<AudioModsSettings> for AudioModsResponse {
 #[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
 /// Omitted fields are retained and the merged profile is validated before writing. Null is invalid.
 pub(crate) struct AudioModsPatch {
-    #[serde(default, deserialize_with = "super::audio_settings::present")]
+    #[serde(default, deserialize_with = "super::deserialize_present")]
     #[cfg_attr(feature = "docs", schema(nullable = false))]
     individual_mods_enabled: Option<bool>,
-    #[serde(default, deserialize_with = "super::audio_settings::present")]
+    #[serde(default, deserialize_with = "super::deserialize_present")]
     #[cfg_attr(feature = "docs", schema(nullable = false))]
     global_mode: Option<AudioModsMode>,
-    #[serde(default, deserialize_with = "super::audio_settings::present")]
+    #[serde(default, deserialize_with = "super::deserialize_present")]
     #[cfg_attr(
         feature = "docs",
         schema(nullable = false, minimum = 50, maximum = 200)
     )]
     global_speed_percent: Option<u16>,
-    #[serde(default, deserialize_with = "super::audio_settings::present")]
+    #[serde(default, deserialize_with = "super::deserialize_present")]
     #[cfg_attr(feature = "docs", schema(nullable = false))]
     global_adjust_pitch: Option<bool>,
 }

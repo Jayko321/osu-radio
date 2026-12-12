@@ -1,17 +1,8 @@
 use super::*;
+use crate::test_support::TestServer;
+use axum::http::Request;
 use osu_radio_client::models::{QueueAvailability, QueueEntryId, QueueItemRef, QueuePlacement};
-
-async fn audio_ids(state: &AppState) -> Vec<i32> {
-    state
-        .services()
-        .beatmap_sets()
-        .search_tracks("")
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|t| t.audio_source_id)
-        .collect()
-}
+use tower::ServiceExt;
 
 async fn queue_json(state: &AppState) -> Value {
     let (status, body) = request(state, "GET", "/api/queue", Value::Null).await;
@@ -30,16 +21,8 @@ async fn api_client_roundtrip_covers_entries_placements_and_both_clears() {
     let ids = audio_ids(&state).await;
     let a = ids[0];
     let b = ids[1];
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let api =
-        osu_radio_client::ApiClient::new(format!("http://{}", listener.local_addr().unwrap()))
-            .unwrap();
-    let server_state = state.clone();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, crate::routes::router(server_state))
-            .await
-            .unwrap();
-    });
+    let server = TestServer::start(state.clone()).await;
+    let api = &server.api;
     api.append_queue(&[a, a, b]).await.unwrap();
     let initial = api.queue().await.unwrap();
     assert_eq!(initial.entries.len(), 3);
@@ -134,8 +117,7 @@ async fn api_client_roundtrip_covers_entries_placements_and_both_clears() {
     assert_eq!(advanced.current_audio_source_id, Some(b));
     api.clear_queue().await.unwrap();
     assert!(api.queue().await.unwrap().entries.is_empty());
-    server.abort();
-    assert!(server.await.unwrap_err().is_cancelled());
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -420,16 +402,8 @@ async fn playlist_append_and_r7_preserve_unavailable_saved_entries() {
     command_request(&state, json!({"command":"play"})).await;
     command_request(&state, json!({"command":"next"})).await;
     let before = state.services().queue().get().await.unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let api =
-        osu_radio_client::ApiClient::new(format!("http://{}", listener.local_addr().unwrap()))
-            .unwrap();
-    let cloned = state.clone();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, crate::routes::router(cloned))
-            .await
-            .unwrap();
-    });
+    let server = TestServer::start(state.clone()).await;
+    let api = &server.api;
     let appended = api.append_playlist_to_queue(playlist.id).await.unwrap();
     assert_eq!(appended.playback_token, before.playback_token);
     let queue = api.queue().await.unwrap();
@@ -469,8 +443,7 @@ async fn playlist_append_and_r7_preserve_unavailable_saved_entries() {
     assert!(started.waiting_for_check);
     assert_eq!(started.current_playlist_item_id, Some(playlist.items[2].id));
     assert_ne!(started.playback_token, before.playback_token);
-    server.abort();
-    assert!(server.await.unwrap_err().is_cancelled());
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -666,7 +639,7 @@ async fn maximum_entry_id_roundtrips_in_queue_playback_and_ndjson_encoding() {
         .await
         .unwrap();
     let client: osu_radio_client::models::PlaybackAssignment =
-        serde_json::from_str(&encode_assignment(&response).unwrap()).unwrap();
+        serde_json::from_str(&crate::routes::ndjson_line(&response).unwrap()).unwrap();
     assert_eq!(client.current_entry_id.unwrap().get(), i64::MAX);
 }
 
@@ -680,22 +653,7 @@ async fn openapi_queue_contract_matches_required_nullable_fields_and_statuses() 
         .append(vec![audio_ids(&state).await[0]])
         .await
         .unwrap();
-    let response = crate::routes::router(state.clone())
-        .oneshot(Request::get("/docs").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
-    let html = std::str::from_utf8(&bytes).unwrap();
-    let spec = html
-        .split_once("type=\"application/json\">")
-        .unwrap()
-        .1
-        .split_once("</script>")
-        .unwrap()
-        .0;
-    let document: Value = serde_json::from_str(spec).unwrap();
+    let document = crate::test_support::openapi_document(state.clone()).await;
     for (path, method) in [
         ("/api/queue/items", "post"),
         ("/api/queue/items/{entry_id}/play", "post"),
@@ -788,16 +746,8 @@ async fn typed_playlist_insertion_keeps_unavailable_items_and_empty_append_is_a_
         .await
         .unwrap();
     let empty = state.services().playlists().create("empty").await.unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let api =
-        osu_radio_client::ApiClient::new(format!("http://{}", listener.local_addr().unwrap()))
-            .unwrap();
-    let cloned = state.clone();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, crate::routes::router(cloned))
-            .await
-            .unwrap();
-    });
+    let server = TestServer::start(state.clone()).await;
+    let api = &server.api;
     let item = QueueItemRef::PlaylistItem {
         playlist_id: playlist.id,
         item_id: playlist.items[0].id,
@@ -872,6 +822,5 @@ async fn typed_playlist_insertion_keeps_unavailable_items_and_empty_append_is_a_
             StatusCode::UNPROCESSABLE_ENTITY
         );
     }
-    server.abort();
-    assert!(server.await.unwrap_err().is_cancelled());
+    server.shutdown().await;
 }

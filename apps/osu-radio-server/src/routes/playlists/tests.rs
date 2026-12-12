@@ -1,38 +1,11 @@
 use super::*;
-use crate::test_support::{beatmap_set, state_with};
+use crate::test_support::{TestServer, beatmap_set, request, state_with};
 use axum::{
     body::Body,
     http::{Request, header},
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
-
-async fn request(
-    state: &AppState,
-    method: &str,
-    path: &str,
-    body: Option<Value>,
-) -> (StatusCode, Value) {
-    let mut builder = Request::builder().method(method).uri(path);
-    if body.is_some() {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
-    }
-    let body = body.map_or_else(Body::empty, |body| {
-        Body::from(serde_json::to_vec(&body).unwrap())
-    });
-    let response = crate::routes::router(state.clone())
-        .oneshot(builder.body(body).unwrap())
-        .await
-        .unwrap();
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
-}
 
 #[tokio::test]
 async fn client_playlist_http_roundtrip_matches_the_server_contract() {
@@ -52,15 +25,8 @@ async fn client_playlist_http_roundtrip_matches_the_server_contract() {
         .unwrap()[0]
         .difficulties
         .clone();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let api =
-        osu_radio_client::ApiClient::new(format!("http://{}", listener.local_addr().unwrap()))
-            .unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, crate::routes::router(state))
-            .await
-            .unwrap();
-    });
+    let server = TestServer::start(state).await;
+    let api = &server.api;
     assert!(api.playlists().await.unwrap().is_empty());
     let created = api.create_playlist(" Test ").await.unwrap();
     assert_eq!(created.name, "Test");
@@ -122,28 +88,14 @@ async fn client_playlist_http_roundtrip_matches_the_server_contract() {
     api.delete_playlist(created.id).await.unwrap();
     assert!(api.playlist(created.id).await.is_err());
     assert_eq!(api.playlists().await.unwrap().len(), 0);
-    server.abort();
+    server.shutdown().await;
 }
 
 #[cfg(feature = "docs")]
 #[tokio::test]
 async fn every_playlist_route_and_item_assignment_is_documented() {
-    let response = crate::routes::router(crate::test_support::empty_state().await)
-        .oneshot(Request::get("/docs").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
-    let html = std::str::from_utf8(&bytes).unwrap();
-    let spec = html
-        .split_once("type=\"application/json\">")
-        .unwrap()
-        .1
-        .split_once("</script>")
-        .unwrap()
-        .0;
-    let document: Value = serde_json::from_str(spec).unwrap();
+    let document =
+        crate::test_support::openapi_document(crate::test_support::empty_state().await).await;
     for (path, method) in [
         ("/api/playlists", "get"),
         ("/api/playlists", "post"),

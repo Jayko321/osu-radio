@@ -1,34 +1,44 @@
 use super::*;
-use crate::{routes::router, test_support::empty_state};
+use crate::{
+    routes::router,
+    test_support::{TestServer, empty_state},
+};
 use axum::{
     body::to_bytes,
     http::{Request, StatusCode},
 };
 use tower::ServiceExt;
 
-#[tokio::test]
-async fn discovery_stream_has_resolved_candidates_and_explicit_completion() {
-    let directory = tempfile::tempdir().unwrap();
-    std::fs::write(directory.path().join("osu!.db"), b"").unwrap();
-    let state = empty_state().await;
-    let body = serde_json::json!({"roots": [directory.path()], "depth": "full"}).to_string();
+async fn discover_events(state: &AppState, body: serde_json::Value) -> Vec<serde_json::Value> {
     let response = router(state.clone())
         .oneshot(
             Request::post("/api/user-data/osu-folders/discover")
                 .header("content-type", "application/json")
-                .body(Body::from(body))
+                .body(Body::from(body.to_string()))
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["content-type"], "application/x-ndjson");
-    let bytes = to_bytes(response.into_body(), 10000).await.unwrap();
-    let events: Vec<serde_json::Value> = std::str::from_utf8(&bytes)
+    let bytes = to_bytes(response.into_body(), 10_000).await.unwrap();
+    std::str::from_utf8(&bytes)
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+        .collect()
+}
+
+#[tokio::test]
+async fn discovery_stream_has_resolved_candidates_and_explicit_completion() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("osu!.db"), b"").unwrap();
+    let state = empty_state().await;
+    let events = discover_events(
+        &state,
+        serde_json::json!({"roots": [directory.path()], "depth": "full"}),
+    )
+    .await;
     assert_eq!(events.len(), 2);
     assert_eq!(events[0]["event"], "candidate");
     assert_eq!(events[0]["kind"], "stable");
@@ -50,25 +60,11 @@ async fn discovery_stream_has_resolved_candidates_and_explicit_completion() {
             .is_empty()
     );
     for depth in ["known", "shallow"] {
-        let response = router(state.clone())
-            .oneshot(
-                Request::post("/api/user-data/osu-folders/discover")
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        serde_json::json!({"roots": [directory.path()], "depth": depth})
-                            .to_string(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = to_bytes(response.into_body(), 10000).await.unwrap();
-        let scoped: Vec<serde_json::Value> = std::str::from_utf8(&bytes)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let scoped = discover_events(
+            &state,
+            serde_json::json!({"roots": [directory.path()], "depth": depth}),
+        )
+        .await;
         assert_eq!(scoped, events, "{depth}");
     }
     let response = router(state.clone())
@@ -113,14 +109,8 @@ async fn preview_and_import_http_roundtrip_is_read_only_then_atomic_and_idempote
     bytes.extend(1_i32.to_le_bytes());
     std::fs::write(&marker, &bytes).unwrap();
     let state = empty_state().await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let api =
-        osu_radio_client::ApiClient::new(format!("http://{}", listener.local_addr().unwrap()))
-            .unwrap();
-    let app = router(state.clone());
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    let server = TestServer::start(state).await;
+    let api = &server.api;
     let path = marker.to_str().unwrap();
     assert_eq!(
         api.osu_folder_metadata(path).await.unwrap().beatmap_count,
@@ -175,27 +165,13 @@ async fn preview_and_import_http_roundtrip_is_read_only_then_atomic_and_idempote
         events.last(),
         Some(&osu_radio_client::FolderDiscoveryEvent::Complete)
     );
-    server.abort();
-    let _ = server.await;
+    server.shutdown().await;
 }
 
 #[cfg(feature = "docs")]
 #[tokio::test]
 async fn folder_selection_routes_are_in_the_served_openapi_document() {
-    let response = router(empty_state().await)
-        .oneshot(Request::get("/docs").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
-    let html = std::str::from_utf8(&body).unwrap();
-    let spec = html
-        .split_once("type=\"application/json\">")
-        .unwrap()
-        .1
-        .split_once("</script>")
-        .unwrap()
-        .0;
-    let document: serde_json::Value = serde_json::from_str(spec).unwrap();
+    let document = crate::test_support::openapi_document(empty_state().await).await;
     for operation in ["discover", "metadata", "import", "{id}/import"] {
         assert!(
             document["paths"][format!("/api/user-data/osu-folders/{operation}")]["post"]

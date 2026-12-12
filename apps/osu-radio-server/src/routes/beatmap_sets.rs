@@ -59,6 +59,37 @@ impl From<AudioSource> for AudioSourceResponse {
     }
 }
 
+#[cfg(feature = "docs")]
+pub(super) const SEARCH_QUERY_DESCRIPTION: &str = "Case-insensitive text search: words, artist/title/creator/author/mapper/diff/source/tag conditions with =, :, != or !:, quoted phrases and quoted exact values ending in !; bpm/star/stars/sr/length accept numeric comparisons; length accepts seconds, m:ss, h:mm:ss, ms/s/m/h. status accepts =, :, !=, !: and ranked/approved/qualified/loved/pending/wip/graveyard/locallymodified/none (comma means OR; negative excludes any matching difficulty); ranked/submitted/created and lastplayed accept =, !=, <, <=, >, >= and : aliases. Dates use UTC year, year-month or year-month-day with -, / or .; equality covers the period. played accepts true/false, yes/no, 1/0 with =, :, !=, !:. lastplayed compares age in s/m/h/d/w (default days), using latest imported osu! play date; unknown dates never match numeric comparisons. Conditions combine with AND; invalid fragments remain literal. A single positive free number also matches online set ID. Blank returns all.";
+
+#[derive(Debug, Serialize)]
+#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
+pub(crate) struct BeatmapDetailsResponse {
+    id: i32,
+    audio_source_id: Option<i32>,
+    difficulty_name: Option<String>,
+    title: Option<String>,
+    title_unicode: Option<String>,
+    artist: Option<String>,
+    artist_unicode: Option<String>,
+    has_cover: bool,
+}
+
+impl From<radio_services::model::BeatmapDetails> for BeatmapDetailsResponse {
+    fn from(map: radio_services::model::BeatmapDetails) -> Self {
+        Self {
+            id: map.id,
+            audio_source_id: map.audio_source_id,
+            difficulty_name: map.difficulty_name,
+            title: map.title,
+            title_unicode: map.title_unicode,
+            artist: map.artist,
+            artist_unicode: map.artist_unicode,
+            has_cover: map.has_cover,
+        }
+    }
+}
+
 #[derive(Default, Deserialize)]
 pub(crate) struct LibraryQuery {
     #[serde(default)]
@@ -72,7 +103,7 @@ pub(crate) struct LibraryQuery {
         path = "/api/beatmap-sets",
         tag = "beatmap-sets",
         description = "Every stored beatmap set with the audio sources its difficulties reference.",
-        params(("q" = Option<String>, Query, description = "Case-insensitive text search: words, artist/title/creator/author/mapper/diff/source/tag conditions with =, :, != or !:, quoted phrases and quoted exact values ending in !; bpm/star/stars/sr/length accept numeric comparisons; length accepts seconds, m:ss, h:mm:ss, ms/s/m/h. status accepts =, :, !=, !: and ranked/approved/qualified/loved/pending/wip/graveyard/locallymodified/none (comma means OR; negative excludes any matching difficulty); ranked/submitted/created and lastplayed accept =, !=, <, <=, >, >= and : aliases. Dates use UTC year, year-month or year-month-day with -, / or .; equality covers the period. played accepts true/false, yes/no, 1/0 with =, :, !=, !:. lastplayed compares age in s/m/h/d/w (default days), using latest imported osu! play date; unknown dates never match numeric comparisons. Conditions combine with AND; invalid fragments remain literal. A single positive free number also matches online set ID. Blank returns all.")),
+        params(("q" = Option<String>, Query, description = SEARCH_QUERY_DESCRIPTION)),
         responses(
             (status = OK, body = Vec<BeatmapSetResponse>),
             (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody)
@@ -214,20 +245,16 @@ mod tests {
         first.files.extend(separate.files);
         first.beatmaps.extend(separate.beatmaps);
         let state = state_with(&[first, beatmap_set(3, "/search/unrelated.mp3")]).await;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, crate::routes::router(state))
-                .await
-                .unwrap();
-        });
+        let server = crate::test_support::TestServer::start(state).await;
         for (query, expected_sets) in [
             ("", 2),
             ("?q=", 2),
             ("?q=%D1%91%D0%B6+a%2Bb%25_%26%3F%23+hard", 1),
             ("?q=does-not-exist", 0),
         ] {
-            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            let mut stream = tokio::net::TcpStream::connect(server.address)
+                .await
+                .unwrap();
             stream.write_all(format!("GET /api/beatmap-sets{query} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
             let mut response = String::new();
             stream.read_to_string(&mut response).await.unwrap();
@@ -242,8 +269,7 @@ mod tests {
                 assert_eq!(body[0]["beatmaps"].as_array().unwrap().len(), 2);
             }
         }
-        server.abort();
-        let _ = server.await;
+        server.shutdown().await;
     }
 
     #[tokio::test]
@@ -319,32 +345,5 @@ mod tests {
             .expect("beatmap sets should be listed");
 
         assert!(listed.is_empty());
-    }
-}
-
-#[derive(Debug, Serialize)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) struct BeatmapDetailsResponse {
-    id: i32,
-    audio_source_id: Option<i32>,
-    difficulty_name: Option<String>,
-    title: Option<String>,
-    title_unicode: Option<String>,
-    artist: Option<String>,
-    artist_unicode: Option<String>,
-    has_cover: bool,
-}
-impl From<radio_services::model::BeatmapDetails> for BeatmapDetailsResponse {
-    fn from(map: radio_services::model::BeatmapDetails) -> Self {
-        Self {
-            id: map.id,
-            audio_source_id: map.audio_source_id,
-            difficulty_name: map.difficulty_name,
-            title: map.title,
-            title_unicode: map.title_unicode,
-            artist: map.artist,
-            artist_unicode: map.artist_unicode,
-            has_cover: map.has_cover,
-        }
     }
 }
