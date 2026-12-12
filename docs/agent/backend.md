@@ -10,7 +10,8 @@ and the [API skill](../../.agents/skills/osu-radio-api/SKILL.md) when changing c
 | Concern | Owner and source | Where to change |
 | --- | --- | --- |
 | Environment, process exit, listener | [`config.rs`](../../apps/osu-radio-server/src/config.rs), [`main.rs`](../../apps/osu-radio-server/src/main.rs) | Configuration and server startup belong here. |
-| HTTP routing and response shape | [`routes/`](../../apps/osu-radio-server/src/routes/mod.rs) | Handlers call services and map results into route DTOs. Keep both feature variants synchronized. |
+| HTTP routing and response shape | [`routes/`](../../apps/osu-radio-server/src/routes/mod.rs) | Handlers call services and map results into shared `radio-protocol` wire DTOs. Keep both feature variants synchronized. |
+| Shared HTTP wire DTOs | [`radio-protocol`](../../crates/radio-protocol/src/lib.rs) | Request/response DTOs shared by server and client (`serde`, plus optional `openapi` enabled via server `docs`). |
 | Persisted-model use cases | [`radio-services`](../../crates/radio-services/src/lib.rs) | Shared services compose registration, snapshot replacement and cleanup for server and CLI; keep handlers focused on HTTP translation. |
 | Request failures | [`error.rs`](../../apps/osu-radio-server/src/error.rs) | Use `ApiError` for HTTP error translation and safe diagnostics. |
 | OpenAPI and Scalar | [`docs.rs`](../../apps/osu-radio-server/src/docs.rs), [`Cargo.toml`](../../apps/osu-radio-server/Cargo.toml) | Documentation metadata and its optional dependencies belong here. |
@@ -23,13 +24,14 @@ types remain free of I/O. Database queries belong to the persistence component,
 whose concrete repositories are documented in [database](database.md).
 
 The GUI calls `osu-radio-client`, not server internals, scanner functions, or
-local osu! files. `ApiClient` has its own wire DTOs; the client also owns reusable
+local osu! files. Server routes and `ApiClient` share wire DTOs through
+`radio-protocol` (re-exported by client `models.rs`); the client also owns reusable
 view models. See [frontend](frontend.md) for their responsibilities. The server streams original audio files by ID; playback runs locally in the
 client. Neither hosted-source providers nor remote hosting are selected.
 
 ## Current startup configuration
 
-The [Arch recipe](../../packaging/arch/PKGBUILD) installs the server beside Qt
+The [Arch recipe](../../packaging/arch/osu-radio-git/PKGBUILD) installs the server beside Qt
 in `/usr/bin` and the complete framework-dependent lazer helper publish under
 `/usr/lib/osu-radio/`. It sets `OSU_LAZER_REALM_PARSER_PATH` at build time to
 `/usr/lib/osu-radio/osu-lazer-realm-parser`; the existing scanner build script
@@ -177,27 +179,31 @@ boundary and decides how to display them.
 
 ## Optional API documentation
 
-The default `docs` feature enables `utoipa`, `utoipa-axum`, and `utoipa-scalar`,
-mounts Scalar at `/docs`, and prints its URL. The dependencies are optional;
-`--no-default-features --features sqlite` removes this documentation code while
-selecting SQLite; `--no-default-features --features postgres` selects PostgreSQL.
+The default `docs` feature enables `utoipa`, `utoipa-axum`, `utoipa-scalar`, and
+`radio-protocol/openapi`, mounts Scalar at `/docs`, and prints its URL. The
+dependencies are optional; `--no-default-features --features sqlite` removes this
+documentation code while selecting SQLite; `--no-default-features --features postgres`
+selects PostgreSQL.
 
-`routes::router` has two mutually exclusive implementations: an ordinary axum
-router without `docs`, and an `OpenApiRouter` with it. A route change must update
-both. Handlers and DTOs use `cfg_attr(feature = "docs", ...)` for OpenAPI
-attributes and schema derives. Keep documentation-only field annotations gated
-as well. Check both feature states using the commands in
-[development](development.md); compiling only one cannot verify the other.
+`routes::router` uses the `api_routes!` macro in `routes/mod.rs` to generate both
+mutually exclusive implementations from one route table: an ordinary axum router
+without `docs`, and an `OpenApiRouter` with it. Handlers use
+`cfg_attr(feature = "docs", ...)` for OpenAPI path attributes, and shared wire DTOs
+in `radio-protocol` use `cfg_attr(feature = "openapi", ...)` for schema derives.
+Keep documentation-only annotations gated as well. Check both feature states using
+the commands in [development](development.md); compiling only one cannot verify the
+other.
 
 ## Database-backed HTTP contracts
 
 `AppState` stores a cloneable `Services` handle; handlers and test fixtures use its
-model-service accessors. The server has no `radio-db` dependency. Handlers retain wire DTOs independent of database models. The client
-continues to use its own [API DTOs](../../crates/osu-radio-client/src/api.rs).
+model-service accessors. The server has no `radio-db` dependency. Server handlers
+and [`ApiClient`](../../crates/osu-radio-client/src/api.rs) share wire DTOs from
+[`radio-protocol`](../../crates/radio-protocol/src/lib.rs), keeping wire shapes
+independent of database models.
 
 | Route | Response and behavior |
 | --- | --- |
-| `GET /api/beatmap-sets` | Optional `q` searches the library; existing contract retained. Array of `{id, online_id, hash, has_multiple_audio_sources, audio_sources, beatmaps}`. Each audio source has `{id, kind, location}`; distinct sources per set, empty arrays allowed. |
 | `GET /api/tracks` | Optional `q`; one record per global audio ID with nullable representative metadata, cover ID, `last_played_at_ms` and all difficulties. Used by Songs. |
 | `GET /api/user-data/audio-mods` | `{individual_mods_enabled, global_profile: {mode, speed_percent, adjust_pitch}}`; default false + none/100/false. |
 | `PATCH /api/user-data/audio-mods` | Optional flat fields `individual_mods_enabled`, `global_mode`, `global_speed_percent`, `global_adjust_pitch`; omitted fields retained, invalid merged profile/null/type/unknown field → 400 without writing. |
@@ -219,7 +225,7 @@ continues to use its own [API DTOs](../../crates/osu-radio-client/src/api.rs).
 | `POST /api/playback/commands` | Tagged `{command:...}`: `play` with optional `audio_source_id`, `pause`, `stop`, `next`, `previous`, `started`, `finished` or `failed`. Start/completion/error commands require `playback_token`; internal device pauses include it too. Stale callbacks return the current assignment without transitioning. |
 | `GET /api/playlists` | ID-ordered summaries `{id, name, item_count, cover_beatmap_id, custom_cover_revision}`. Counts include unavailable entries; automatic artwork comes only from the first inserted item. |
 | `POST /api/playlists` | `{name}` creates a trimmed nonempty name; 201 with a complete summary, 400 for blank names. Equal names are allowed. |
-| `GET /api/playlists/{id}` | `{id, name, items}`; each item includes stable source key, saved ordinary/Unicode title and artist labels, item ID, nullable current library/audio/cover IDs and `last_played_at_ms`. 404 for an absent playlist. |
+| `GET /api/playlists/{id}` | `{id, name, items}`; each item includes stable source key, saved ordinary/Unicode title and artist labels, item ID, nullable current library/audio/cover IDs, osu!radio `last_played_at_ms` and the matched difficulty's `osu_last_played_at_ms`. 404 for an absent playlist. |
 | `PATCH /api/playlists/{id}` | `{name}` renames; 200 with a complete summary, 400 for blank names, 404 if absent. |
 | `DELETE /api/playlists/{id}` | 204 and membership cascade; 404 if absent. Does not change the queue. |
 | `POST /api/playlists/{id}/items` | `{beatmap_ids:[...]}` atomically adds current difficulties and returns the full playlist. Repeated source keys are idempotent. Missing beatmap/hash is 400 with no partial additions. |
@@ -241,12 +247,6 @@ continues to use its own [API DTOs](../../crates/osu-radio-client/src/api.rs).
 | `POST /api/user-data/osu-folders/{id}/import` | Fully rereads a registered source and atomically replaces its library and imported collections. Returns 200 with the current folder, preserving settings; unknown/deleted ID returns 404. |
 | `PATCH /api/user-data/osu-folders/{id}` | Optional `label` and `enabled`; 200 with folder, or 404. Omitted fields remain unchanged; explicit null clears label. Supplied non-null labels are trimmed by the service. |
 | `DELETE /api/user-data/osu-folders/{id}` | 204 when removed, 404 when absent. Transactional cascade and shared cleanup; no file deletion. |
-
-Each `beatmaps` entry adds `id`, `audio_source_id`, `difficulty_name`, `title`,
-`title_unicode`, `artist`, `artist_unicode`, and `has_cover`. Cover availability
-means a stored reference exists, not that the file is currently readable. The
-single repository aggregate joins difficulties and metadata while retaining a
-distinct, ID-ordered audio-source list per set. Existing fields remain unchanged.
 
 ### Audio settings
 
@@ -283,8 +283,9 @@ launch source after rebinding, while the queue row may have another profile.
 Writes preserve queue revision/token, volume settings and original duration.
 The server continues serving the original audio; applying mods is client work.
 
-Client [wire types](../../crates/osu-radio-client/src/models.rs) are
-`AudioModsMode`, `AudioModsProfile`, `AudioModsSettings` and `AudioModsPatch`.
+Shared [`radio-protocol`](../../crates/radio-protocol/src/audio.rs) wire types
+(re-exported by client [`models.rs`](../../crates/osu-radio-client/src/models.rs))
+are `AudioModsMode`, `AudioModsProfile`, `AudioModsSettings` and `AudioModsPatch`.
 The [ApiClient](../../crates/osu-radio-client/src/api.rs) exposes async methods:
 `audio_mods() -> Result<AudioModsSettings, ApiError>`,
 `update_audio_mods(&AudioModsPatch) -> Result<AudioModsSettings, ApiError>` and
@@ -439,8 +440,11 @@ all queue/playback endpoints. [Route tests](../../apps/osu-radio-server/src/rout
 cover wire transitions, atomic validation, metadata/duration, repeated callbacks,
 initial/reconnected snapshots, duplicate-ID tokens, notification ordering,
 heartbeat detection and subscriber cancellation. The
-[media tests](../../apps/osu-radio-server/src/routes/media.rs) additionally check
-that duration probing rejects FIFO sources before opening them.
+[shared duration tests](../../crates/radio-services/src/duration.rs) additionally
+check extensionless audio formats and rejection of FIFO sources before opening them.
+HTTP duration and playback probe the current file via this same service function;
+import and Refresh separately store a prepared value for future search. Missing or
+invalid files yield unknown duration; unexpected blocking-task failures remain errors.
 
 [T06 transport tests](../../apps/osu-radio-server/src/routes/queue_transport_tests.rs)
 exercise actual ApiClient/server roundtrips, atomic 404/extraction failures, exact
@@ -496,42 +500,65 @@ and [client folder workflow](frontend.md#qt-frontend).
 
 ### Library search
 
-The optional `q` parameter is split with Rust `split_whitespace()`. Every word must
-match a literal substring of a track's tags, artist, title or difficulty; words
-may match different fields or different difficulties sharing that audio ID.
-Artist/title Unicode variants are included. Query and metadata use Unicode
-`to_lowercase()`, matching the stored normalized tags; this is not full Unicode
-case folding or accent normalization. Special characters have no SQL wildcard or
-regular-expression meaning. Missing/whitespace-only queries preserve the complete
-library response, including empty sets, and existing order is retained without ranking.
+The optional `q` searches case-insensitive literal words across artist/title
+(including Unicode variants), mapper, source, difficulty and individual tags.
+Words and conditions combine with AND across references of the same audio.
+`artist`, `title`, `creator`/`author`/`mapper`, `diff`, `source` and `tag`
+accept `=` or `:` for inclusion and `!=` or `!:` for exclusion. Unquoted
+values match substrings; quoted values match a phrase with .NET word boundaries,
+and a trailing `!` after the closing quote requires the complete field. A single
+positive free integer also matches online set ID. Unknown or incomplete syntax
+remains literal text. Query and stored text use Rust `to_lowercase()`; there is no
+transliteration, accent removal, wildcard or user-regex interpretation.
 
-Both endpoints use the same service search and read snapshot (SQLite transaction,
-PostgreSQL repeatable-read/read-only). SQL matches each word against derived
-Rust-normalized text columns and normalized tags, returning only audio IDs.
-The service intersects those IDs across words, then loads complete results for
-matched audio in sorted, disjoint batches of at most 500 parameters inside the
-same transaction. It does not load the entire library's text into Rust for each
-search. No matches skip full loading; blank queries keep the streamed aggregate
-path. See [database](database.md#search-reads) for normalization and migration.
+Numeric `bpm`, `star`/`stars`/`sr` and `length` accept `=`, `!=`, `<`, `<=`,
+`>`, `>=` and their `:` aliases. Constraints on one field apply to one known
+value; different fields may match different difficulties of the same audio.
+BPM equality includes ±0.5, while ordered comparisons have no tolerance. Stars
+are floored to hundredths. Length is the imported full audio duration, accepts
+seconds, `m:ss`, `h:mm:ss`, or `ms`/`s`/`m`/`h`, and does not change with
+playback speed. Unknown values do not match, including for `!=`.
+
+`status` accepts ranked, approved, qualified, loved, pending, wip, graveyard,
+locallymodified and none, case-insensitively; comma-separated names are OR within
+one condition. Negative status excludes audio when any difficulty matches.
+`ranked` and `submitted`/`created` compare UTC year, month or day periods using
+`-`, `/` or `.`; equality covers the period and `>` starts at the next period.
+Repeated conditions for a date field apply to one known set date; unknown dates
+never match, including `!=`. `played` accepts true/false, yes/no and 1/0;
+`lastplayed` compares the age of the latest imported osu! play date among all
+difficulties, using s/m/h/d/w or days by default. Unknown play dates fail numeric
+age comparisons. osu!radio listening history does not affect these filters.
+
+`GET /api/tracks` uses service search and a consistent read snapshot (SQLite
+transaction, PostgreSQL repeatable-read/read-only). SQL selects literal candidates; phrase
+boundaries are checked on streamed candidate fields in Rust. The service combines
+matching audio IDs and loads complete results inside the same transaction. No
+matches skip full loading; blank queries keep the streamed aggregate path. See
+[database](database.md#search-reads) for normalization and migration.
 All audio references participate globally by ID. Tags apply to all audio in their
 set; matching a difficulty does not include unrelated audio from the same set.
 The response retains only matched audio and all their metadata references, keeping
-representative titles/covers unchanged. `has_multiple_audio_sources` is computed
+representative titles/covers unchanged. `set_has_multiple_audio_sources` is computed
 before filtering so clients retain difficulty annotations when only one audio remains.
 `search_tracks` groups returned references into unique audio tracks in existing order.
 
-The compact [tracks route](../../apps/osu-radio-server/src/routes/tracks.rs) returns
+The [tracks route](../../apps/osu-radio-server/src/routes/tracks.rs) returns
 `{audio_source_id, title, title_unicode, artist, artist_unicode, cover_beatmap_id,
 difficulties}`. Text and cover ID are nullable. Representative text comes from the
 lowest beatmap ID, even if null; cover uses the lowest ID with a stored reference.
 Each difficulty is `{beatmap_id, beatmap_set_id, beatmap_set_online_id,
-difficulty_name, set_has_multiple_audio_sources}` (online ID nullable, used for the Discord cover), ordered by beatmap ID; duplicate names with
+difficulty_name, set_has_multiple_audio_sources, osu_last_played_at_ms}` (online ID and osu! play date nullable; online ID is used for the Discord cover), ordered by beatmap ID; duplicate names with
 different IDs remain. The client retains every difficulty in `Track`, choosing
 ordinary/Unicode/unknown text and unique subtitle names only for multi-audio sets.
-Server and client DTOs are independent. Both router variants register this route.
-[HTTP equivalence tests](../../apps/osu-radio-server/src/routes/tracks.rs) compare
-complete client tracks against the legacy endpoint, including null text, cover
-selection, split sets, shared audio, repeated names and encoded query symbols.
+Server and client share the `radio-protocol` `LibraryTrack` and `TrackDifficulty`
+DTOs. Both router variants register this route.
+[HTTP tests](../../apps/osu-radio-server/src/routes/tracks.rs) exercise query
+extraction, literal symbol decoding, null text, cover selection, split sets,
+shared audio, repeated names and an extended encoded query under both documentation
+configurations.
+[Client HTTP contracts](../../crates/osu-radio-client/src/api/contract_tests.rs)
+check the exact encoded `/api/tracks` query.
 
 Matching takes O(K × S) for K query words and S searchable text/relationships.
 Database reads, sorting, response serialization and transport are separate costs;
@@ -539,8 +566,6 @@ this is not an O(n) promise for the whole HTTP request. Migration v17 backfills
 the normalized text in bounded pages; immutable metadata identity is unchanged.
 [Service search contracts](../../crates/radio-services/src/tests/search.rs) exercise
 matching and concurrent replacement across a read snapshot on both backends.
-[HTTP tests](../../apps/osu-radio-server/src/routes/beatmap_sets.rs) exercise actual
-query extraction and literal symbol decoding under both documentation configurations.
 
 [Media handlers](../../apps/osu-radio-server/src/routes/media.rs) resolve IDs through
 services, then use `spawn_blocking` for filesystem reads and Lofty probing. Lofty
@@ -573,8 +598,7 @@ Additional client lifecycle assertions distinguish missing/nonexecutable child
 binaries, early exit and invalid UTF-8 output, and observe cleanup after explicit
 shutdown, startup cancellation and Drop. Binary resolution precedence is checked
 in child-only environment probes with private executable paths; no shared binary
-or parent environment is changed. The [coverage worklist](test-coverage.md#client-http-boundaries-and-lifecycle-2026-10-15)
-records executed Linux results and unforced failure paths.
+or parent environment is changed.
 
 The ignored integration test
 [`the_embedded_server_answers_on_the_port_it_reports`](../../crates/osu-radio-client/tests/embedded_server.rs)
@@ -587,12 +611,9 @@ folder-validation tests live in `radio-services`, as described in [database](dat
 The [router contracts](../../apps/osu-radio-server/src/routes/mod.rs) now verify
 all API paths and method/path pairs with `docs` enabled/disabled, reject
 unsupported verbs and resolve every served OpenAPI schema reference. Projection
-checks compare complete track/set DTO JSON; rejected settings patches retain old
+checks compare complete track DTO JSON; rejected settings patches retain old
 values. [AppState tests](../../apps/osu-radio-server/src/state.rs) reopen a private
 SQLite database to verify paused queue recovery and monotone shared notifications.
-The [coverage worklist](test-coverage.md#server-routes-projections-and-recovery-2026-10-15)
-records actual runs and the separate benchmark, PostgreSQL compile-only, platform
-and physical-output limits.
 
 All behavior above is source-confirmed. Recommended checks and actual validation
 results must be reported separately; a source review or compile check is not a

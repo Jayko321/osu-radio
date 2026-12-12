@@ -153,21 +153,6 @@ fn external_server_connects_without_a_local_binary_and_survives_qt_shutdown() {
     assert_child_reaped(directory.path());
 }
 
-#[test]
-fn gallery_is_offline_and_its_adapter_notifies_only_on_changes() {
-    let directory = tempfile::tempdir().expect("empty working directory");
-    let output = run(
-        &["--component-gallery"],
-        "offscreen",
-        directory.path(),
-        Path::new("/no/server/allowed"),
-        "gallery",
-    );
-    assert_probe(&output);
-    assert!(!output.contains("System media Qt attach:"), "{output}");
-    assert!(!directory.path().join("starts").exists());
-}
-
 #[cfg(target_os = "windows")]
 #[test]
 #[ignore = "requires a Windows desktop and the native windows Qt plugin"]
@@ -248,36 +233,10 @@ fn native_system_media_detaches_before_hwnd_destruction_on_all_exit_paths() {
 }
 
 #[test]
-fn gallery_queue_uses_the_shared_virtualized_panel_without_a_server() {
-    let directory = tempfile::tempdir().expect("isolated gallery queue");
-    assert_probe(&run(
-        &["--component-gallery"],
-        "offscreen",
-        directory.path(),
-        Path::new("/no/server/allowed"),
-        "gallery-queue",
-    ));
-    assert!(!directory.path().join("starts").exists());
-}
-
-#[test]
-fn gallery_insertion_menus_share_typed_actions_without_a_server() {
-    let directory = tempfile::tempdir().expect("isolated gallery insertions");
-    assert_probe(&run(
-        &["--component-gallery"],
-        "offscreen",
-        directory.path(),
-        Path::new("/no/server/allowed"),
-        "gallery-insert",
-    ));
-    assert!(!directory.path().join("starts").exists());
-}
-
-#[test]
 fn offline_controls_handle_keyboard_disabled_states_and_presentation_bindings() {
     let directory = tempfile::tempdir().expect("isolated controls probe");
     let output = run(
-        &["--component-gallery"],
+        &[],
         "offscreen",
         directory.path(),
         Path::new("/no/server/allowed"),
@@ -295,7 +254,7 @@ fn offline_controls_handle_keyboard_disabled_states_and_presentation_bindings() 
 fn offline_menus_and_modals_preserve_value_roles_focus_and_dismissal_rules() {
     let directory = tempfile::tempdir().expect("isolated popup probe");
     let output = run(
-        &["--component-gallery"],
+        &[],
         "offscreen",
         directory.path(),
         Path::new("/no/server/allowed"),
@@ -313,7 +272,7 @@ fn offline_menus_and_modals_preserve_value_roles_focus_and_dismissal_rules() {
 fn offline_mods_popup_renders_state_and_emits_mouse_and_keyboard_intents() {
     let directory = tempfile::tempdir().expect("isolated mods popup probe");
     let output = run(
-        &["--component-gallery"],
+        &[],
         "offscreen",
         directory.path(),
         Path::new("/no/server/allowed"),
@@ -332,7 +291,7 @@ fn offline_mods_popup_renders_state_and_emits_mouse_and_keyboard_intents() {
 fn offline_progress_drag_is_cancelled_when_launch_or_speed_changes() {
     let directory = tempfile::tempdir().expect("isolated progress probe");
     let output = run(
-        &["--component-gallery"],
+        &[],
         "offscreen",
         directory.path(),
         Path::new("/no/server/allowed"),
@@ -340,20 +299,6 @@ fn offline_progress_drag_is_cancelled_when_launch_or_speed_changes() {
     );
     assert_probe(&output);
     assert!(!directory.path().join("starts").exists());
-}
-
-#[test]
-fn gallery_mods_popup_uses_the_shared_mock_without_a_server() {
-    let directory = tempfile::tempdir().expect("isolated gallery mods");
-    assert_probe(&run(
-        &["--component-gallery"],
-        "offscreen",
-        directory.path(),
-        Path::new("/no/server/allowed"),
-        "gallery-mods",
-    ));
-    assert!(!directory.path().join("starts").exists());
-    assert!(!directory.path().join("library.sqlite").exists());
 }
 
 #[cfg(unix)]
@@ -390,7 +335,7 @@ fn live_mods_controls_use_f1_retry_individual_mode_and_flush_at_close() {
 fn offline_window_bar_routes_controls_and_resize_edges_without_a_window_manager() {
     let directory = tempfile::tempdir().expect("isolated window-controls probe");
     let output = run(
-        &["--component-gallery"],
+        &[],
         "offscreen",
         directory.path(),
         Path::new("/no/server/allowed"),
@@ -403,14 +348,20 @@ fn offline_window_bar_routes_controls_and_resize_edges_without_a_window_manager(
     );
 }
 
+#[cfg(unix)]
 #[test]
-fn offline_composed_panels_gate_mutations_and_preserve_ids_and_delegate_lifetimes() {
+fn composed_panels_gate_mutations_and_preserve_ids_and_delegate_lifetimes() {
+    use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().expect("isolated composed-panel probe");
+    let server = directory.path().join("fixture-server");
+    std::fs::write(&server, include_str!("fixtures/server.py")).expect("write fixture");
+    std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o700))
+        .expect("executable fixture");
     let output = run(
-        &["--component-gallery"],
+        &[],
         "offscreen",
         directory.path(),
-        Path::new("/no/server/allowed"),
+        &server,
         "controls-panels",
     );
     assert_probe(&output);
@@ -418,13 +369,14 @@ fn offline_composed_panels_gate_mutations_and_preserve_ids_and_delegate_lifetime
         output.contains("Adapter probe passed: controls-panels"),
         "{output}"
     );
+    assert_child_reaped(directory.path());
 }
 
 #[test]
-fn every_embedded_image_and_font_decodes_in_the_offline_gallery() {
+fn every_embedded_image_and_font_decodes() {
     let directory = tempfile::tempdir().expect("isolated asset probe");
     let output = run(
-        &["--component-gallery"],
+        &[],
         "offscreen",
         directory.path(),
         Path::new("/no/server/allowed"),
@@ -998,6 +950,45 @@ fn real_backend_uses_a_disposable_database() {
     let output = run(&[], "offscreen", directory.path(), &server, "empty");
     assert_probe(&output);
     assert!(directory.path().join("library.sqlite").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "needs cargo build -p osu-radio-server --locked (SQLite)"]
+fn real_backend_songs_search_preserves_sort_and_selection() {
+    let directory = tempfile::tempdir().expect("isolated search backend directory");
+    let server = Path::new(env!("CARGO_BIN_EXE_osu-radio-qt")).with_file_name("osu-radio-server");
+    assert!(
+        server.is_file(),
+        "build the server before running this test"
+    );
+    assert_probe(&run(&[], "offscreen", directory.path(), &server, "empty"));
+    let seeded = Command::new("python3").args(["-c", r"
+import json, sqlite3
+with sqlite3.connect('library.sqlite') as db:
+    db.execute('PRAGMA foreign_keys=ON')
+    db.execute('INSERT INTO osu_installations (id,user_data_id,kind,root_path,marker_path) VALUES (1,1,?,?,?)', ('stable',json.dumps('/test/osu'),json.dumps('/test/osu/osu!.db')))
+    for identifier, title, artist in [(1,'Z freedom','xi'),(2,'A freedom','alpha'),(3,'M other','zeta')]:
+        db.execute('INSERT INTO beatmap_sets (id,installation_id) VALUES (?,1)',(identifier,))
+        db.execute('INSERT INTO beatmap_metadata (hash,title,artist,audio_file,search_title,search_artist,search_title_unicode,search_artist_unicode,search_mapper,search_source) VALUES (?,?,?,?,?,?,?,?,?,?)',(str(identifier),title,artist,'audio.mp3',title.lower(),artist.lower(),'','','',''))
+        db.execute('INSERT INTO audio_sources (id,kind,location) VALUES (?, ?, ?)',(identifier,'local','/test/audio-'+str(identifier)))
+        for n, difficulty in enumerate(['Easy','Hard'] if identifier == 1 else ['Normal']):
+            db.execute('INSERT INTO beatmaps (id,beatmap_set_id,hash,difficulty_name,search_difficulty_name,metadata_hash,audio_source_id) VALUES (?,?,?,?,?,?,?)',(identifier*10+n,1 if identifier == 3 else identifier,'test-'+str(identifier)+'-'+difficulty,difficulty,difficulty.lower(),str(identifier),identifier))
+    db.execute('INSERT INTO tags (id,name) VALUES (1,?)',('xi',))
+    db.execute('INSERT INTO beatmap_set_tags (beatmap_set_id,tag_id) VALUES (2,1)')
+"]).current_dir(directory.path()).output().expect("seed disposable search fixture");
+    assert!(
+        seeded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seeded.stderr)
+    );
+    assert_probe(&run(
+        &[],
+        "offscreen",
+        directory.path(),
+        &server,
+        "search-real",
+    ));
 }
 
 #[cfg(unix)]

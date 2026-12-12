@@ -1,6 +1,4 @@
-use std::{collections::HashMap, sync::Arc, time::Duration};
-
-use crate::BeatmapSet;
+use std::{sync::Arc, time::Duration};
 
 /// Independent local display choices; source metadata stays unchanged.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -105,68 +103,11 @@ impl Track {
     }
 }
 
-/// Preserves server set/audio order; metadata and cover choice use beatmap ID order.
-#[must_use]
-pub fn library_tracks(sets: &[BeatmapSet]) -> Vec<Track> {
-    let mut order = Vec::new();
-    let mut groups = HashMap::<i32, Vec<_>>::new();
-    for set in sets {
-        for audio in &set.audio_sources {
-            if !groups.contains_key(&audio.id) {
-                order.push(audio.id);
-            }
-            groups.entry(audio.id).or_default();
-        }
-        let split = set.has_multiple_audio_sources || set.audio_sources.len() > 1;
-        for map in &set.beatmaps {
-            if let Some(id) = map.audio_source_id
-                && let Some(maps) = groups.get_mut(&id)
-            {
-                maps.push((map, set.id, set.online_id, split));
-            }
-        }
-    }
-    order
-        .into_iter()
-        .map(|id| {
-            let mut maps = groups.remove(&id).unwrap_or_default();
-            maps.sort_by_key(|(map, _, _, _)| map.id);
-            let representative = maps.first().map(|(map, _, _, _)| *map);
-            Track::from(crate::models::LibraryTrack {
-                audio_source_id: id,
-                last_played_at_ms: None,
-                volume_percent: None,
-                mods: None,
-                title: representative.and_then(|map| map.title.clone()),
-                title_unicode: representative.and_then(|map| map.title_unicode.clone()),
-                artist: representative.and_then(|map| map.artist.clone()),
-                artist_unicode: representative.and_then(|map| map.artist_unicode.clone()),
-                cover_beatmap_id: maps
-                    .iter()
-                    .find(|(map, _, _, _)| map.has_cover)
-                    .map(|(map, _, _, _)| map.id),
-                difficulties: maps
-                    .into_iter()
-                    .map(
-                        |(map, set_id, online_id, split)| crate::models::TrackDifficulty {
-                            beatmap_id: map.id,
-                            beatmap_set_id: set_id,
-                            beatmap_set_online_id: online_id,
-                            difficulty_name: map.difficulty_name.clone(),
-                            set_has_multiple_audio_sources: split,
-                        },
-                    )
-                    .collect(),
-            })
-        })
-        .collect()
-}
-
 fn text(ordinary: Option<&str>, unicode: Option<&str>, unknown: &str) -> String {
     preferred_text(ordinary, unicode, false, unknown)
 }
 
-fn preferred_text(
+pub(crate) fn preferred_text(
     ordinary: Option<&str>,
     unicode: Option<&str>,
     prefer_unicode: bool,
@@ -219,6 +160,13 @@ pub fn selection_after_refresh(tracks: &[Track], selected: Option<i32>) -> Optio
     selected
         .filter(|id| tracks.iter().any(|track| track.audio_source_id == *id))
         .or_else(|| tracks.first().map(|track| track.audio_source_id))
+}
+
+#[must_use]
+pub(crate) fn selection_id_after_refresh(ids: &[i32], selected: Option<i32>) -> Option<i32> {
+    selected
+        .filter(|id| ids.contains(id))
+        .or_else(|| ids.first().copied())
 }
 
 impl From<crate::models::LibraryTrack> for Track {
@@ -274,35 +222,41 @@ impl From<crate::models::LibraryTrack> for Track {
 #[allow(clippy::indexing_slicing)]
 mod tests {
     use super::*;
-    use crate::{AudioSource, models::BeatmapDetails};
+    use crate::models::{LibraryTrack, TrackDifficulty};
 
-    fn set(ids: &[i32], maps: Vec<BeatmapDetails>) -> BeatmapSet {
-        BeatmapSet {
-            has_multiple_audio_sources: ids.len() > 1,
-            id: 1,
-            online_id: None,
-            hash: None,
-            beatmaps: maps,
-            audio_sources: ids
-                .iter()
-                .map(|id| AudioSource {
-                    id: *id,
-                    kind: "local".into(),
-                    location: String::new(),
-                })
-                .collect(),
+    fn difficulty(id: i32, name: Option<&str>, split: bool) -> TrackDifficulty {
+        TrackDifficulty {
+            osu_last_played_at_ms: None,
+            beatmap_id: id,
+            beatmap_set_id: 1,
+            beatmap_set_online_id: None,
+            difficulty_name: name.map(str::to_owned),
+            set_has_multiple_audio_sources: split,
         }
     }
-    fn map(id: i32, audio: i32, name: &str) -> BeatmapDetails {
-        BeatmapDetails {
-            id,
-            audio_source_id: Some(audio),
-            difficulty_name: Some(name.into()),
-            title: Some("Title".into()),
-            artist: Some("Artist".into()),
-            ..BeatmapDetails::default()
-        }
+
+    fn library_track(
+        id: i32,
+        title: Option<&str>,
+        title_unicode: Option<&str>,
+        artist: Option<&str>,
+        cover_beatmap_id: Option<i32>,
+        difficulties: Vec<TrackDifficulty>,
+    ) -> Track {
+        Track::from(LibraryTrack {
+            audio_source_id: id,
+            last_played_at_ms: None,
+            volume_percent: None,
+            mods: None,
+            title: title.map(str::to_owned),
+            title_unicode: title_unicode.map(str::to_owned),
+            artist: artist.map(str::to_owned),
+            artist_unicode: None,
+            cover_beatmap_id,
+            difficulties,
+        })
     }
+
     #[test]
     fn snapshots_share_metadata_and_isolate_presentation_edits() {
         let original = Track::new("Title", "Artist", Duration::from_secs(90));
@@ -320,77 +274,61 @@ mod tests {
         assert_eq!(original.title, "Title");
         assert_eq!(original.duration, Some(Duration::from_secs(90)));
     }
+
     #[test]
-    fn groups_globally_and_only_annotates_split_audio() {
-        let mut cover = map(2, 10, "Hard");
-        cover.has_cover = true;
-        let tracks = library_tracks(&[
-            set(
-                &[10, 20],
+    fn only_annotates_split_audio_and_deduplicates_difficulty_labels() {
+        let tracks = vec![
+            library_track(
+                10,
+                Some("Title"),
+                None,
+                Some("Artist"),
+                Some(2),
                 vec![
-                    cover,
-                    map(1, 10, "Easy"),
-                    map(3, 20, "Insane"),
-                    map(6, 10, "Hard"),
+                    difficulty(1, Some("Easy"), true),
+                    difficulty(2, Some("Hard"), true),
+                    difficulty(4, Some("Another"), false),
+                    difficulty(6, Some("Hard"), true),
                 ],
             ),
-            set(&[10], vec![map(4, 10, "Another")]),
-            set(&[30], vec![map(5, 30, "Normal")]),
-        ]);
-        assert_eq!(
-            tracks.iter().map(|t| t.audio_source_id).collect::<Vec<_>>(),
-            [10, 20, 30]
-        );
+            library_track(
+                20,
+                Some("Title"),
+                None,
+                Some("Artist"),
+                None,
+                vec![difficulty(3, Some("Insane"), true)],
+            ),
+            library_track(
+                30,
+                Some("Title"),
+                None,
+                Some("Artist"),
+                None,
+                vec![difficulty(5, Some("Normal"), false)],
+            ),
+        ];
         assert_eq!(tracks[0].subtitle, "Artist | Easy, Hard");
-        assert_eq!(
-            tracks[0]
-                .difficulties
-                .iter()
-                .map(|map| map.beatmap_id)
-                .collect::<Vec<_>>(),
-            [1, 2, 4, 6]
-        );
-        assert_eq!(
-            tracks[0]
-                .difficulties
-                .iter()
-                .filter(|map| map.difficulty_name.as_deref() == Some("Hard"))
-                .count(),
-            2
-        );
         assert_eq!(tracks[0].cover_beatmap_id, Some(2));
         assert_eq!(tracks[2].subtitle, "Artist");
         assert_eq!(selection_after_refresh(&tracks, Some(20)), Some(20));
         assert_eq!(selection_after_refresh(&tracks, Some(99)), Some(10));
         assert_eq!(selection_after_refresh(&[], Some(10)), None);
     }
-    #[test]
-    fn filtered_audio_keeps_its_title_cover_and_difficulty_annotation() {
-        let mut cover = map(2, 10, "Hard");
-        cover.has_cover = true;
-        cover.title = Some("Alternate".into());
-        let mut original = set(
-            &[10, 20],
-            vec![map(1, 10, "Easy"), cover, map(3, 20, "Insane")],
-        );
-        let before = library_tracks(&[original.clone()]);
-        original.audio_sources.retain(|audio| audio.id == 10);
-        original
-            .beatmaps
-            .retain(|map| map.audio_source_id == Some(10));
-        assert_eq!(library_tracks(&[original]), vec![before[0].clone()]);
-    }
 
     #[test]
     fn missing_metadata_and_duration_are_explicit() {
-        let map = BeatmapDetails {
-            id: 1,
-            audio_source_id: Some(7),
-            title: Some(" ".into()),
-            title_unicode: Some("曲".into()),
-            ..BeatmapDetails::default()
-        };
-        let tracks = library_tracks(&[set(&[7, 8], vec![map])]);
+        let tracks = vec![
+            library_track(
+                7,
+                Some(" "),
+                Some("曲"),
+                None,
+                None,
+                vec![difficulty(1, None, true)],
+            ),
+            library_track(8, None, None, None, None, Vec::new()),
+        ];
         assert_eq!(tracks[0].title, "曲");
         assert_eq!(tracks[0].artist, "Unknown artist");
         assert_eq!(tracks[1].title, "Unknown title");

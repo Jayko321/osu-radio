@@ -1,8 +1,9 @@
 use super::*;
-use crate::controller::AppCommand;
-use crate::controller::tests::queue_row;
+use crate::controller::tests::{queue_item, set_current_track};
+use crate::controller::{AppCommand, AppUpdate};
 use crate::models::{LibraryTrack, TrackDifficulty};
 use std::sync::Arc;
+use std::time::Duration;
 
 pub(super) fn assignment(
     revision: u64,
@@ -29,6 +30,7 @@ pub(super) fn assignment(
             artist_unicode: None,
             cover_beatmap_id: Some(id.saturating_add(100)),
             difficulties: vec![TrackDifficulty {
+                osu_last_played_at_ms: None,
                 beatmap_id: id,
                 beatmap_set_id: 1,
                 beatmap_set_online_id: None,
@@ -77,9 +79,9 @@ pub(super) fn queue_entry(track: LibraryTrack, position: usize) -> crate::models
 #[tokio::test]
 async fn offline_queue_open_reports_connection_requirement_and_close_aborts_pending_work() {
     let (mut state, updates) = crate::controller::tests::controller();
-    std::sync::Arc::make_mut(&mut state.upcoming.view.entries)
-        .push(queue_row(crate::controller::tests::track(42), 1));
-    state.upcoming.view.message = "old error".into();
+    let item = queue_item(&mut state, crate::controller::tests::track(42), 1);
+    state.upcoming.entries.push(item);
+    state.upcoming.message = "old error".into();
     state.upcoming.request = u64::MAX;
     state.refresh_queue();
     assert_eq!(
@@ -89,10 +91,10 @@ async fn offline_queue_open_reports_connection_requirement_and_close_aborts_pend
     );
     state.set_queue_visible(true);
     assert_eq!(state.upcoming.request, 0);
-    assert_eq!(state.upcoming.state().entries.len(), 1);
-    assert!(!state.upcoming.state().loading);
+    assert_eq!(state.upcoming.entries.len(), 1);
+    assert!(!state.upcoming.loading);
     assert_eq!(
-        state.upcoming.state().message,
+        state.upcoming.message,
         "Connect to the server to view the queue."
     );
     assert!(
@@ -109,7 +111,7 @@ async fn offline_queue_open_reports_connection_requirement_and_close_aborts_pend
     state.queue_loaded(1, Err("late failure".into()));
     assert_eq!(updates.lock().unwrap().len(), count);
     assert_eq!(
-        state.upcoming.state().message,
+        state.upcoming.message,
         "Connect to the server to view the queue."
     );
 }
@@ -126,7 +128,8 @@ async fn queue_snapshot_older_than_assignment_is_refetched_before_replacing_rows
     state.session = Some(session);
     state.player.assignment = Some(assignment(5, 9, 7, PlaybackMode::Paused));
     state.upcoming.open = true;
-    state.upcoming.view.entries = vec![queue_row(crate::controller::tests::track(42), 1)].into();
+    let row = queue_item(&mut state, crate::controller::tests::track(42), 1);
+    state.upcoming.entries = vec![row];
     let old_queue = crate::models::QueueState {
         entries: vec![queue_entry(
             assignment(4, 8, 99, PlaybackMode::Paused).track.unwrap(),
@@ -135,6 +138,8 @@ async fn queue_snapshot_older_than_assignment_is_refetched_before_replacing_rows
         current_entry_id: None,
         history_len: 0,
         waiting_for_check: false,
+        shuffle: false,
+        repeat: crate::models::RepeatMode::Off,
         mode: PlaybackMode::Paused,
         revision: 4,
         playback_token: 8,
@@ -160,15 +165,9 @@ async fn queue_snapshot_older_than_assignment_is_refetched_before_replacing_rows
     });
     state.queue_loaded(0, Ok(old_queue));
     assert_eq!(state.upcoming.request, 1);
-    assert!(state.upcoming.state().loading);
+    assert!(state.upcoming.loading);
     assert_eq!(
-        state
-            .upcoming
-            .state()
-            .entries
-            .first()
-            .unwrap()
-            .audio_source_id,
+        state.upcoming.entries.first().unwrap().audio_source_id,
         Some(42)
     );
     assert!(
@@ -185,18 +184,12 @@ async fn queue_snapshot_older_than_assignment_is_refetched_before_replacing_rows
         .unwrap()
         .unwrap();
     state.complete(completed);
-    assert!(!state.upcoming.state().loading);
+    assert!(!state.upcoming.loading);
     assert_eq!(
-        state
-            .upcoming
-            .state()
-            .entries
-            .first()
-            .unwrap()
-            .audio_source_id,
+        state.upcoming.entries.first().unwrap().audio_source_id,
         Some(103)
     );
-    assert!(state.upcoming.state().message.is_empty());
+    assert!(state.upcoming.message.is_empty());
     assert!(state.upcoming.task.is_none());
     assert_eq!(state.player.assignment.as_ref().unwrap().revision, 5);
     server.await.unwrap();
@@ -224,20 +217,18 @@ async fn queue_view_preserves_order_duplicates_and_media_outside_search() {
         current_entry_id: Some(crate::models::QueueEntryId::new(1).unwrap()),
         history_len: 0,
         waiting_for_check: false,
+        shuffle: false,
+        repeat: crate::models::RepeatMode::Off,
         mode: PlaybackMode::Paused,
         revision: 5,
         playback_token: 9,
     };
     state.queue_loaded(2, Ok(queue.clone()));
-    assert!(
-        state.upcoming.view.entries.is_empty(),
-        "stale request ignored"
-    );
+    assert!(state.upcoming.entries.is_empty(), "stale request ignored");
     state.queue_loaded(3, Ok(queue.clone()));
     assert_eq!(
         state
             .upcoming
-            .view
             .entries
             .iter()
             .map(|row| row.audio_source_id)
@@ -245,7 +236,7 @@ async fn queue_view_preserves_order_duplicates_and_media_outside_search() {
         [Some(7), Some(42), Some(103), Some(42)]
     );
     assert!(
-        state.library.tracks.is_empty(),
+        state.library.track_ids.is_empty(),
         "queue metadata does not populate Songs search"
     );
     state.set_visible_queue_media(vec![(crate::models::QueueEntryId::new(2).unwrap(), true)]);
@@ -267,26 +258,13 @@ async fn queue_view_preserves_order_duplicates_and_media_outside_search() {
         },
     );
     state.media_completed(ticket, None, Some(261_000), true);
+    let projected = state.upcoming.project_view(&state.tracks);
     assert_eq!(
-        state
-            .upcoming
-            .view
-            .entries
-            .get(1)
-            .unwrap()
-            .track
-            .duration_label(),
+        projected.entries.get(1).unwrap().track.duration_label(),
         "04:21"
     );
     assert_eq!(
-        state
-            .upcoming
-            .view
-            .entries
-            .get(3)
-            .unwrap()
-            .track
-            .duration_label(),
+        projected.entries.get(3).unwrap().track.duration_label(),
         "04:21"
     );
     assert!(matches!(
@@ -301,7 +279,7 @@ async fn queue_view_preserves_order_duplicates_and_media_outside_search() {
     assert_eq!(
         state
             .upcoming
-            .view
+            .project_view(&state.tracks)
             .entries
             .get(1)
             .unwrap()
@@ -313,13 +291,13 @@ async fn queue_view_preserves_order_duplicates_and_media_outside_search() {
     state.set_queue_visible(false);
     state.queue_loaded(3, Err("late failure".into()));
     assert!(
-        state.upcoming.view.message.is_empty(),
+        state.upcoming.message.is_empty(),
         "closed panel ignores late responses"
     );
     state.upcoming.open = true;
     state.queue_loaded(state.upcoming.request, Err("queue unavailable".into()));
-    assert_eq!(state.upcoming.view.entries.len(), 4);
-    assert_eq!(state.upcoming.view.message, "queue unavailable");
+    assert_eq!(state.upcoming.entries.len(), 4);
+    assert_eq!(state.upcoming.message, "queue unavailable");
 }
 
 #[tokio::test]
@@ -388,7 +366,7 @@ async fn same_audio_assignment_without_duration_preserves_probed_metadata() {
         .media
         .durations
         .insert(1, Some(Duration::from_secs(42)));
-    state.player.current_track.as_mut().unwrap().duration = Some(Duration::from_secs(42));
+    state.tracks.set_duration(1, Some(Duration::from_secs(42)));
     state.emit_selection();
     let generation = state.playback.as_ref().unwrap().generation();
     let mut resumed = assignment(2, 4, 1, PlaybackMode::Paused);
@@ -399,7 +377,7 @@ async fn same_audio_assignment_without_duration_preserves_probed_metadata() {
         Some(Duration::from_secs(42))
     );
     assert_eq!(
-        state.player.selected_track.as_ref().unwrap().duration,
+        state.player.selected_track(&state.tracks).unwrap().duration,
         Some(Duration::from_secs(42))
     );
     assert_eq!(
@@ -458,7 +436,7 @@ async fn started_assignment_updates_recent_dates_without_restart_or_selection_ch
         ],
         true,
     );
-    state.command(AppCommand::SetTrackSort(TrackSort::RecentlyPlayed));
+    state.command(AppCommand::SetTrackSort(TrackSort::RecentlyListened));
     let (worker, downloads) = crate::playback::Worker::spawn_fake(Arc::new(|_| {})).unwrap();
     state.playback = Some(worker);
     state.downloads = Some(downloads);
@@ -468,24 +446,20 @@ async fn started_assignment_updates_recent_dates_without_restart_or_selection_ch
     let mut started = assignment(2, 4, 2, PlaybackMode::Paused);
     started.track.as_mut().unwrap().last_played_at_ms = Some(100);
     state.apply_assignment(started);
+    assert_eq!(state.library.track_ids, [2, 1]);
     assert_eq!(
         state
             .library
-            .tracks
-            .iter()
-            .map(|row| row.audio_source_id)
-            .collect::<Vec<_>>(),
-        [2, 1]
-    );
-    assert_eq!(
-        state.library.tracks.first().unwrap().last_played_at_ms,
+            .project_tracks(&state.tracks)
+            .first()
+            .unwrap()
+            .last_played_at_ms,
         Some(100)
     );
     assert_eq!(
         state
             .player
-            .current_track
-            .as_ref()
+            .current_track(&state.tracks)
             .unwrap()
             .last_played_at_ms,
         Some(100)
@@ -501,7 +475,12 @@ async fn started_assignment_updates_recent_dates_without_restart_or_selection_ch
         true,
     );
     assert_eq!(
-        state.library.tracks.first().unwrap().last_played_at_ms,
+        state
+            .library
+            .project_tracks(&state.tracks)
+            .first()
+            .unwrap()
+            .last_played_at_ms,
         Some(100)
     );
     state.playback.take().unwrap().shutdown();
@@ -956,11 +935,9 @@ fn queue_media_demand_survives_empty_main_view_and_is_removed_on_close_or_new_qu
     let (mut state, _) = crate::controller::tests::controller();
     state.replace_tracks(Vec::new(), true);
     state.upcoming.open = true;
-    state.upcoming.view.entries = vec![
-        queue_row(crate::controller::tests::track(42), 1),
-        queue_row(crate::controller::tests::track(103), 2),
-    ]
-    .into();
+    let row1 = queue_item(&mut state, crate::controller::tests::track(42), 1);
+    let row2 = queue_item(&mut state, crate::controller::tests::track(103), 2);
+    state.upcoming.entries = vec![row1, row2];
     state.set_visible_queue_media(vec![(crate::models::QueueEntryId::new(1).unwrap(), true)]);
     state.set_visible_media(Vec::new());
     assert_eq!(
@@ -982,6 +959,8 @@ fn queue_media_demand_survives_empty_main_view_and_is_removed_on_close_or_new_qu
         current_entry_id: None,
         history_len: 0,
         waiting_for_check: false,
+        shuffle: false,
+        repeat: crate::models::RepeatMode::Off,
         mode: PlaybackMode::Stopped,
         revision: 0,
         playback_token: 0,
@@ -1011,7 +990,10 @@ async fn late_queue_and_assignment_metadata_use_current_unicode_choices_without_
     state.apply_assignment(first.clone());
     let worker_generation = state.playback.as_ref().unwrap().generation();
     state.command(AppCommand::SetTrackNamePreferences(preferences));
-    assert_eq!(state.player.current_track.as_ref().unwrap().title, "曲");
+    assert_eq!(
+        state.player.current_track(&state.tracks).unwrap().title,
+        "曲"
+    );
     assert_eq!(state.player.assignment.as_ref().unwrap().playback_token, 9);
     assert_eq!(
         state.playback.as_ref().unwrap().generation(),
@@ -1024,6 +1006,8 @@ async fn late_queue_and_assignment_metadata_use_current_unicode_choices_without_
             current_entry_id: None,
             history_len: 0,
             waiting_for_check: false,
+            shuffle: false,
+            repeat: crate::models::RepeatMode::Off,
             mode: PlaybackMode::Paused,
             revision: 5,
             playback_token: 9,
@@ -1035,7 +1019,7 @@ async fn late_queue_and_assignment_metadata_use_current_unicode_choices_without_
     assert!(
         state
             .upcoming
-            .view
+            .project_view(&state.tracks)
             .entries
             .iter()
             .all(|row| row.track.title == "曲" && row.track.artist == "演奏者")
@@ -1043,7 +1027,7 @@ async fn late_queue_and_assignment_metadata_use_current_unicode_choices_without_
     first.revision = 6;
     state.apply_assignment(first);
     assert_eq!(
-        state.player.current_track.as_ref().unwrap().artist,
+        state.player.current_track(&state.tracks).unwrap().artist,
         "演奏者"
     );
     assert_eq!(
@@ -1057,7 +1041,7 @@ async fn late_queue_and_assignment_metadata_use_current_unicode_choices_without_
 fn discord_uses_local_source_rejects_old_tokens_and_ignores_selection() {
     let (mut state, _) = crate::controller::tests::controller();
     let assigned = assignment(1, 9, 42, PlaybackMode::Playing);
-    state.player.current_track = assigned.track.clone().map(Track::from);
+    set_current_track(&mut state, Track::from(assigned.track.clone().unwrap()));
     state.player.assignment = Some(assigned);
     let mut playback = crate::playback::Playback {
         current_audio_id: Some(42),
@@ -1091,7 +1075,7 @@ fn discord_uses_local_source_rejects_old_tokens_and_ignores_selection() {
 fn name_preference_change_cannot_republish_previous_token_for_the_same_audio() {
     let (mut state, _) = crate::controller::tests::controller();
     let assigned = assignment(1, 9, 42, PlaybackMode::Playing);
-    state.player.current_track = assigned.track.clone().map(Track::from);
+    set_current_track(&mut state, Track::from(assigned.track.clone().unwrap()));
     state.player.assignment = Some(assigned);
     state.worker_update(crate::playback::Playback {
         current_audio_id: Some(42),

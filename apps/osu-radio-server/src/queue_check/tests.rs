@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::{beatmap_set, empty_state, state_with};
+use crate::test_support::{audio_ids, beatmap_set, empty_state, next_ndjson_frame, state_with};
 use radio_services::{
     PlaybackCommand, PlaybackMode, QueueAvailability, QueueItemRef, QueuePlacement,
 };
@@ -589,34 +589,16 @@ async fn restored_fully_unavailable_playlist_stays_stopped_and_old_result_is_ign
 #[tokio::test]
 async fn committed_revisions_reach_ndjson_and_folder_deletion_is_published_without_checks() {
     use axum::{body::Body, extract::State, http::Request};
-    use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    async fn frame(body: &mut Body) -> serde_json::Value {
-        let bytes = timeout(DEADLINE, body.frame())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
-            .into_data()
-            .unwrap();
-        serde_json::from_slice(&bytes).unwrap()
-    }
-
     let state = state_with(&[beatmap_set(1, "/events")]).await;
-    let audio = state
-        .services()
-        .beatmap_sets()
-        .search_tracks("")
-        .await
-        .unwrap()[0]
-        .audio_source_id;
+    let audio = audio_ids(&state).await[0];
     let (worker, mut operations) = controlled(state.clone());
     let mut body = crate::routes::playback::events(State(state.clone()))
         .await
         .unwrap()
         .into_body();
-    let initial = frame(&mut body).await;
+    let initial = next_ndjson_frame(&mut body).await;
     let response = crate::routes::router(state.clone())
         .oneshot(
             Request::post("/api/queue/items")
@@ -630,11 +612,11 @@ async fn committed_revisions_reach_ndjson_and_folder_deletion_is_published_witho
         .unwrap();
     assert!(response.status().is_success());
     let operation = next(&mut operations).await;
-    let appended = frame(&mut body).await;
+    let appended = next_ndjson_frame(&mut body).await;
     assert!(appended["revision"].as_u64().unwrap() > initial["revision"].as_u64().unwrap());
     operation.finish(true);
     settled(&state).await;
-    let available = frame(&mut body).await;
+    let available = next_ndjson_frame(&mut body).await;
     assert!(available["revision"].as_u64().unwrap() > appended["revision"].as_u64().unwrap());
     assert_eq!(available["mode"], "stopped");
     assert_eq!(available["playback_token"], initial["playback_token"]);
@@ -672,7 +654,7 @@ async fn committed_revisions_reach_ndjson_and_folder_deletion_is_published_witho
         removed.entries[0].availability,
         QueueAvailability::Unavailable
     );
-    let notification = frame(&mut body).await;
+    let notification = next_ndjson_frame(&mut body).await;
     assert_eq!(notification["revision"], removed.revision);
     assert!(removed.revision > unchanged.revision);
     worker.shutdown().await.unwrap();
@@ -688,13 +670,7 @@ async fn folder_route_wakes_worker_and_late_check_cannot_restore_deleted_source(
     use tower::ServiceExt;
 
     let state = state_with(&[beatmap_set(1, "/deleted-folder")]).await;
-    let audio = state
-        .services()
-        .beatmap_sets()
-        .search_tracks("")
-        .await
-        .unwrap()[0]
-        .audio_source_id;
+    let audio = audio_ids(&state).await[0];
     state.services().queue().append(vec![audio]).await.unwrap();
     let (worker, mut operations) = controlled(state.clone());
     let operation = next(&mut operations).await;

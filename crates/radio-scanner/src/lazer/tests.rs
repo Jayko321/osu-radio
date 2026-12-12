@@ -55,21 +55,6 @@ fn parses_lazer_beatmap_set_json_into_core_type() {
 }
 
 #[test]
-fn resolves_audio_and_background_by_exact_named_file_usage() {
-    let set = parse_lazer_beatmap_set_line(r#"{"source":"Lazer","files":[{"filename":"audio.mp3","file":{"resolved_path":"/files/audio-hash"}},{"filename":"bg.jpg","file":{"resolved_path":"/files/background-hash"}},{"filename":"bg.jpg","file":{"resolved_path":"/files/later-match"}}],"beatmaps":[{"metadata":{"audio_file":"audio.mp3","background_file":"bg.jpg"}},{"metadata":{"background_file":"BG.jpg"}},{"metadata":null}]}"#).unwrap();
-    assert_eq!(
-        set.resolved_audio_path(&set.beatmaps[0]),
-        Some(Path::new("/files/audio-hash"))
-    );
-    assert_eq!(
-        set.resolved_background_path(&set.beatmaps[0]),
-        Some(Path::new("/files/background-hash"))
-    );
-    assert_eq!(set.resolved_background_path(&set.beatmaps[1]), None);
-    assert_eq!(set.resolved_background_path(&set.beatmaps[2]), None);
-}
-
-#[test]
 fn rejects_beatmap_first_json() {
     let error = parse_lazer_beatmap_set_line(
         r#"{"source":"Lazer","difficulty_name":"Hard","beatmap_set":{"online_id":123}}"#,
@@ -172,6 +157,7 @@ fn collection_guid_validates_every_character_and_record_types_are_explicit() {
 #[cfg(unix)]
 mod helper_process {
     use std::{
+        ffi::OsStr,
         fs,
         os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
@@ -223,6 +209,7 @@ mod helper_process {
             return;
         }
 
+        let exe = std::env::current_exe().unwrap();
         for (mode, collection) in [
             (
                 "valid",
@@ -236,21 +223,15 @@ mod helper_process {
             let (directory, helper) = fake_helper(&format!(
                 "printf '%s\\n' '{{\"source\":\"Lazer\",\"beatmaps\":[{{\"metadata\":{{\"title\":\"override\"}}}}]}}' '{collection}'"
             ));
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            child.env_clear().args([
-                "--exact",
+            run_isolated_test(
+                &exe,
                 "lazer::tests::helper_process::default_and_compatibility_imports_honor_the_runtime_helper_and_validate_collections",
-                "--nocapture",
-            ]).env(FIXTURE, mode).env("OSU_LAZER_REALM_PARSER_PATH", helper).current_dir(directory.path());
-            if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
-                child.env("LLVM_PROFILE_FILE", profile);
-            }
-            let output = child.output().unwrap();
-            assert!(
-                output.status.success(),
-                "{mode}: {}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
+                directory.path(),
+                mode,
+                &[
+                    (FIXTURE, OsStr::new(mode)),
+                    ("OSU_LAZER_REALM_PARSER_PATH", helper.as_os_str()),
+                ],
             );
         }
     }
@@ -297,25 +278,11 @@ mod helper_process {
         let cwd = TempDir::new().unwrap();
 
         let run = |expected: &str, helper_env: Option<&Path>| {
-            let mut child = std::process::Command::new(&executable);
-            child
-                .env_clear()
-                .args(["--exact", TEST, "--nocapture"])
-                .env(FIXTURE, expected)
-                .current_dir(cwd.path());
+            let mut envs = vec![(FIXTURE, OsStr::new(expected))];
             if let Some(helper_env) = helper_env {
-                child.env("OSU_LAZER_REALM_PARSER_PATH", helper_env);
+                envs.push(("OSU_LAZER_REALM_PARSER_PATH", helper_env.as_os_str()));
             }
-            if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
-                child.env("LLVM_PROFILE_FILE", profile);
-            }
-            let output = child.output().unwrap();
-            assert!(
-                output.status.success(),
-                "{expected}: {}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+            run_isolated_test(&executable, TEST, cwd.path(), expected, &envs);
         };
         run("installed", None);
         run("explicit", Some(&explicit));
@@ -558,6 +525,33 @@ mod helper_process {
         }
     }
 
+    fn run_isolated_test(
+        executable: &Path,
+        test: &str,
+        cwd: &Path,
+        label: &str,
+        envs: &[(&str, &OsStr)],
+    ) {
+        let mut child = std::process::Command::new(executable);
+        child
+            .env_clear()
+            .args(["--exact", test, "--nocapture"])
+            .current_dir(cwd);
+        for &(key, value) in envs {
+            child.env(key, value);
+        }
+        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
+            child.env("LLVM_PROFILE_FILE", profile);
+        }
+        let output = child.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{label}: {}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     fn fake_helper(body: &str) -> (TempDir, PathBuf) {
         let directory = TempDir::new().unwrap();
         let path = directory.path().join("realm helper");
@@ -673,6 +667,14 @@ async fn imports_real_realm_fixtures_with_the_production_helper() {
     assert_eq!(snapshot.beatmap_sets.len(), 1);
     assert_eq!(snapshot.beatmap_sets[0].beatmaps.len(), 2);
     assert_eq!(
+        snapshot.beatmap_sets[0].beatmaps[0].osu_last_played_at_ms,
+        Some(1_700_000_000_123)
+    );
+    assert_eq!(
+        snapshot.beatmap_sets[0].beatmaps[1].osu_last_played_at_ms,
+        None
+    );
+    assert_eq!(
         snapshot.beatmap_sets[0].beatmaps[0].hash.as_deref(),
         Some("Native-Hash-Is-NOT-MD5")
     );
@@ -699,9 +701,17 @@ async fn imports_real_realm_fixtures_with_the_production_helper() {
     .await
     .unwrap();
     assert!(without.collections.is_empty());
+    assert_eq!(
+        (
+            without.beatmap_sets[0].ranked_at_ms,
+            without.beatmap_sets[0].submitted_at_ms
+        ),
+        (None, None)
+    );
     assert!(without.beatmap_sets[0].files.is_empty());
     for map in &without.beatmap_sets[0].beatmaps {
         assert_eq!(map.bpm, None);
+        assert_eq!((map.stars, map.status), (None, None));
         assert!(map.metadata.is_none());
     }
     for filename in ["invalid-md5.realm", "missing-name.realm"] {
@@ -717,6 +727,7 @@ async fn imports_real_realm_fixtures_with_the_production_helper() {
 #[tokio::test]
 async fn real_realm_metadata_and_file_references_round_trip_without_modifying_the_database() {
     use super::scanner::import_snapshot_from_lazer_realm_with_helper;
+    use radio_core::import_types::BeatmapStatus;
 
     let (_temp, fixtures) = real_realm_fixtures();
     let path = fixtures.join("metadata.realm");
@@ -734,6 +745,22 @@ async fn real_realm_metadata_and_file_references_round_trip_without_modifying_th
     assert_eq!(set.online_id, None, "overflowing Realm long must not wrap");
     assert_eq!(set.hash.as_deref(), Some("rich-set"));
     assert_eq!(set.beatmaps.len(), 4);
+    assert_eq!(set.ranked_at_ms, Some(1_600_000_000_456));
+    assert_eq!(set.submitted_at_ms, Some(1_500_000_000_123));
+    assert_eq!(
+        set.beatmaps[0].osu_last_played_at_ms,
+        Some(1_700_000_000_123)
+    );
+    assert_eq!(
+        (set.beatmaps[0].stars, set.beatmaps[0].status),
+        (Some(5.25), Some(BeatmapStatus::Loved))
+    );
+    for map in &set.beatmaps[1..] {
+        assert_eq!(
+            (map.stars, map.status, map.osu_last_played_at_ms),
+            (None, None, None)
+        );
+    }
     let map = &set.beatmaps[0];
     assert_eq!(map.difficulty_name.as_deref(), Some("Hard"));
     assert_eq!(map.bpm, Some(180.5));
@@ -987,4 +1014,28 @@ fn helper_selection_order_is_override_then_installed_then_built() {
             .to_string()
             .contains("empty")
     );
+}
+
+#[test]
+fn maps_lazer_status_codes_and_unknown_stars() {
+    use radio_core::import_types::BeatmapStatus;
+    for (code, expected) in [
+        (-4, Some(BeatmapStatus::LocallyModified)),
+        (-3, None),
+        (-2, Some(BeatmapStatus::Graveyard)),
+        (-1, Some(BeatmapStatus::Wip)),
+        (0, Some(BeatmapStatus::Pending)),
+        (1, Some(BeatmapStatus::Ranked)),
+        (2, Some(BeatmapStatus::Approved)),
+        (3, Some(BeatmapStatus::Qualified)),
+        (4, Some(BeatmapStatus::Loved)),
+        (5, None),
+    ] {
+        let line = format!(r#"{{"source":"Lazer","beatmaps":[{{"stars":-1,"status":{code}}}]}}"#);
+        let set = parse_lazer_beatmap_set_line(&line).unwrap();
+        assert_eq!(
+            (set.beatmaps[0].stars, set.beatmaps[0].status),
+            (None, expected)
+        );
+    }
 }

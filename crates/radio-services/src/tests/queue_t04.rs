@@ -1,4 +1,4 @@
-use super::*;
+use super::{play_queue as play, *};
 use crate::{
     PlaybackCommand as Command, PlaybackMode as Mode, QueueAvailability as Availability,
     QueueItemRef, QueuePlacement,
@@ -48,15 +48,6 @@ async fn maps(db: &TestDatabase, installation: i32) -> Vec<crate::model::Beatmap
         .await
         .unwrap();
     db.beatmaps().for_set(sets[0].id).await.unwrap()
-}
-
-async fn play(db: &TestDatabase) -> crate::PlaybackAssignment {
-    db.queue()
-        .command(Command::Play {
-            audio_source_id: None,
-        })
-        .await
-        .unwrap()
 }
 
 async fn stale_checks(db: &TestDatabase, checks: Vec<crate::QueueCheck>) {
@@ -454,26 +445,11 @@ async fn exact_keys_and_shared_audio(db: &TestDatabase) {
     db.osu_installations().delete(c).await.unwrap();
 }
 
-#[cfg(feature = "sqlite")]
 async fn reject_step(db: &TestDatabase, table: &str, event: &str) {
-    sql(db, &format!("CREATE TRIGGER t04_failure BEFORE {event} ON {table} BEGIN SELECT RAISE(ABORT, 't04 forced failure'); END")).await;
-}
-#[cfg(feature = "postgres")]
-async fn reject_step(db: &TestDatabase, table: &str, event: &str) {
-    sql(db, "CREATE FUNCTION t04_failure_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 't04 forced failure'; END $$").await;
-    sql(db, &format!("CREATE TRIGGER t04_failure BEFORE {event} ON {table} FOR EACH ROW EXECUTE FUNCTION t04_failure_fn()")).await;
+    install_abort_trigger(db, "t04_failure", event, table, None, "t04 forced failure").await;
 }
 async fn allow_step(db: &TestDatabase, table: &str) {
-    #[cfg(feature = "sqlite")]
-    {
-        let _ = table;
-        sql(db, "DROP TRIGGER t04_failure").await;
-    }
-    #[cfg(feature = "postgres")]
-    {
-        sql(db, &format!("DROP TRIGGER t04_failure ON {table}")).await;
-        sql(db, "DROP FUNCTION t04_failure_fn()").await;
-    }
+    remove_abort_trigger(db, "t04_failure", table).await;
 }
 
 #[allow(clippy::too_many_lines)] // Exercise failures at every late write in the same complete snapshot fixture.
@@ -598,10 +574,18 @@ async fn rollback_and_visibility(db: &TestDatabase, other: &TestDatabase) {
     }
     let before = db.queue().get().await.unwrap();
     // The shared workflow has reached its commit barrier; another pool still sees the old snapshot.
-    let tx = db.database.begin().await.unwrap();
-    crate::OsuInstallationService::replace_imported_snapshot_in(&tx, installation, &replacement)
+    let durations = crate::osu_installation::prepare_durations(&replacement.beatmap_sets)
         .await
         .unwrap();
+    let tx = db.database.begin().await.unwrap();
+    crate::OsuInstallationService::replace_imported_snapshot_in(
+        &tx,
+        installation,
+        &replacement,
+        &durations,
+    )
+    .await
+    .unwrap();
     assert_ne!(tx.queue().get().await.unwrap(), before);
     assert_eq!(other.queue().get().await.unwrap(), before);
     assert_eq!(maps(other, installation).await, old_maps);
@@ -632,11 +616,16 @@ async fn rollback_and_visibility(db: &TestDatabase, other: &TestDatabase) {
     let cancelled_snapshot = initial.clone();
     let (reached, barrier) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
+        let durations =
+            crate::osu_installation::prepare_durations(&cancelled_snapshot.beatmap_sets)
+                .await
+                .unwrap();
         let tx = services.database.begin().await.unwrap();
         crate::OsuInstallationService::replace_imported_snapshot_in(
             &tx,
             installation,
             &cancelled_snapshot,
+            &durations,
         )
         .await
         .unwrap();

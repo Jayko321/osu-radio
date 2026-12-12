@@ -1,83 +1,35 @@
-use radio_services::{FolderChanges, RegisterFolderError, UserDataOverview};
-use std::path::PathBuf;
-
 use axum::{
     Json,
     extract::{Path as RoutePath, State},
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use radio_protocol::{OsuFolder, OsuFolderChanges, RegisterOsuFolder, UserData};
 use radio_services::model::OsuInstallation;
-use serde::{Deserialize, Deserializer, Serialize};
+use radio_services::{FolderChanges, RegisterFolderError, UserDataOverview};
 
 use crate::{error::ApiError, state::AppState};
 
-#[derive(Debug, Serialize)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) struct UserDataResponse {
-    pub(crate) id: i32,
-    pub(crate) osu_folders: Vec<OsuFolderResponse>,
-}
-
-#[derive(Debug, Serialize)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) struct OsuFolderResponse {
-    pub(crate) id: i32,
-    #[cfg_attr(feature = "docs", schema(value_type = String, example = "lazer"))]
-    pub(crate) kind: &'static str,
-    pub(crate) root_path: String,
-    pub(crate) marker_path: String,
-    pub(crate) label: Option<String>,
-    pub(crate) enabled: bool,
-    #[cfg_attr(feature = "docs", schema(example = "2026-01-01T00:00:00Z"))]
-    pub(crate) last_scanned_at: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) struct RegisterOsuFolderRequest {
-    #[cfg_attr(feature = "docs", schema(value_type = String, example = "D:/osu"))]
-    pub(crate) path: PathBuf,
-    #[serde(default)]
-    pub(crate) label: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) struct UpdateOsuFolderRequest {
-    /// Absent leaves the label alone; an explicit `null` clears it.
-    #[allow(clippy::option_option)]
-    #[serde(default, deserialize_with = "deserialize_present_field")]
-    #[cfg_attr(feature = "docs", schema(value_type = Option<String>, nullable = true))]
-    pub(crate) label: Option<Option<String>>,
-    #[serde(default)]
-    pub(crate) enabled: Option<bool>,
-}
-
-impl From<OsuInstallation> for OsuFolderResponse {
-    fn from(installation: OsuInstallation) -> Self {
-        Self {
-            id: installation.id,
-            kind: installation.kind.as_str(),
-            root_path: installation.root_path.to_string_lossy().into_owned(),
-            marker_path: installation.marker_path.to_string_lossy().into_owned(),
-            label: installation.label,
-            enabled: installation.enabled,
-            last_scanned_at: installation.last_scanned_at,
-        }
+pub(super) fn wire_osu_folder(installation: OsuInstallation) -> OsuFolder {
+    OsuFolder {
+        id: installation.id,
+        kind: installation.kind.as_str().to_owned(),
+        root_path: installation.root_path.to_string_lossy().into_owned(),
+        marker_path: installation.marker_path.to_string_lossy().into_owned(),
+        label: installation.label,
+        enabled: installation.enabled,
+        last_scanned_at: installation.last_scanned_at,
     }
 }
 
-impl From<UserDataOverview> for UserDataResponse {
-    fn from(overview: UserDataOverview) -> Self {
-        Self {
-            id: overview.id,
-            osu_folders: overview
-                .osu_folders
-                .into_iter()
-                .map(OsuFolderResponse::from)
-                .collect(),
-        }
+fn wire_user_data(overview: UserDataOverview) -> UserData {
+    UserData {
+        id: overview.id,
+        osu_folders: overview
+            .osu_folders
+            .into_iter()
+            .map(wire_osu_folder)
+            .collect(),
     }
 }
 
@@ -100,16 +52,6 @@ pub(super) fn registration_error(error: RegisterFolderError) -> ApiError {
     }
 }
 
-/// Distinguishes an absent JSON field from one explicitly set to `null`, which plain
-/// `Option<Option<T>>` collapses into the same value.
-fn deserialize_present_field<'de, T, D>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    T: Deserialize<'de>,
-    D: Deserializer<'de>,
-{
-    T::deserialize(deserializer).map(Some)
-}
-
 #[cfg_attr(
     feature = "docs",
     utoipa::path(
@@ -118,17 +60,17 @@ where
         tag = "user-data",
         description = "The singleton settings row with every registered osu! folder.",
         responses(
-            (status = OK, body = UserDataResponse),
+            (status = OK, body = UserData),
             (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody)
         )
     )
 )]
 pub(crate) async fn get_user_data(
     State(state): State<AppState>,
-) -> Result<Json<UserDataResponse>, ApiError> {
+) -> Result<Json<UserData>, ApiError> {
     let overview = state.services().user_data().overview().await?;
 
-    Ok(Json(UserDataResponse::from(overview)))
+    Ok(Json(wire_user_data(overview)))
 }
 
 #[cfg_attr(
@@ -139,19 +81,17 @@ pub(crate) async fn get_user_data(
         tag = "user-data",
         description = "Every registered osu! folder. An empty list is a valid state.",
         responses(
-            (status = OK, body = Vec<OsuFolderResponse>),
+            (status = OK, body = Vec<OsuFolder>),
             (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody)
         )
     )
 )]
 pub(crate) async fn list_osu_folders(
     State(state): State<AppState>,
-) -> Result<Json<Vec<OsuFolderResponse>>, ApiError> {
+) -> Result<Json<Vec<OsuFolder>>, ApiError> {
     let folders = state.services().osu_installations().all().await?;
 
-    Ok(Json(
-        folders.into_iter().map(OsuFolderResponse::from).collect(),
-    ))
+    Ok(Json(folders.into_iter().map(wire_osu_folder).collect()))
 }
 
 #[cfg_attr(
@@ -161,10 +101,10 @@ pub(crate) async fn list_osu_folders(
         path = "/api/user-data/osu-folders",
         tag = "user-data",
         description = "Registers an osu! folder by its absolute path. Discovery re-proves the installation and derives its kind; the client's claim is never trusted.",
-        request_body = RegisterOsuFolderRequest,
+        request_body = RegisterOsuFolder,
         responses(
-            (status = CREATED, body = OsuFolderResponse),
-            (status = CONFLICT, description = "The folder is already registered.", body = OsuFolderResponse),
+            (status = CREATED, body = OsuFolder),
+            (status = CONFLICT, description = "The folder is already registered.", body = OsuFolder),
             (status = BAD_REQUEST, description = "The path is relative, holds no installation, or holds more than one.", body = crate::error::ApiErrorBody),
             (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody)
         )
@@ -172,7 +112,7 @@ pub(crate) async fn list_osu_folders(
 )]
 pub(crate) async fn register_osu_folder(
     State(state): State<AppState>,
-    Json(request): Json<RegisterOsuFolderRequest>,
+    Json(request): Json<RegisterOsuFolder>,
 ) -> Result<Response, ApiError> {
     let registered = state
         .services()
@@ -186,7 +126,7 @@ pub(crate) async fn register_osu_folder(
     } else {
         StatusCode::CONFLICT
     };
-    let folder = OsuFolderResponse::from(registered.into_installation());
+    let folder = wire_osu_folder(registered.into_installation());
 
     Ok((status, Json(folder)).into_response())
 }
@@ -199,9 +139,9 @@ pub(crate) async fn register_osu_folder(
         tag = "user-data",
         description = "Edits `label` and `enabled` only. An absent field is left alone; an explicit null label clears it. Changing the path means DELETE then POST.",
         params(("id" = i32, Path, description = "The registered folder's id.")),
-        request_body = UpdateOsuFolderRequest,
+        request_body = OsuFolderChanges,
         responses(
-            (status = OK, body = OsuFolderResponse),
+            (status = OK, body = OsuFolder),
             (status = NOT_FOUND, body = crate::error::ApiErrorBody),
             (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody)
         )
@@ -210,8 +150,8 @@ pub(crate) async fn register_osu_folder(
 pub(crate) async fn update_osu_folder(
     State(state): State<AppState>,
     RoutePath(id): RoutePath<i32>,
-    Json(request): Json<UpdateOsuFolderRequest>,
-) -> Result<Json<OsuFolderResponse>, ApiError> {
+    Json(request): Json<OsuFolderChanges>,
+) -> Result<Json<OsuFolder>, ApiError> {
     let updated = state
         .services()
         .osu_installations()
@@ -224,10 +164,8 @@ pub(crate) async fn update_osu_folder(
         )
         .await?;
 
-    updated.map_or_else(
-        || Err(unknown_folder(id)),
-        |folder| Ok(Json(OsuFolderResponse::from(folder))),
-    )
+    let folder = updated.ok_or_else(|| unknown_folder(id))?;
+    Ok(Json(wire_osu_folder(folder)))
 }
 
 #[cfg_attr(
@@ -259,12 +197,14 @@ pub(crate) async fn remove_osu_folder(
     }
 }
 
-fn unknown_folder(id: i32) -> ApiError {
+pub(super) fn unknown_folder(id: i32) -> ApiError {
     ApiError::not_found(format!("No osu! folder is registered with id {id}."))
 }
 
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
+    use std::path::PathBuf;
+
     use crate::test_support::{empty_state, lazer_folder};
 
     use super::*;
@@ -272,7 +212,7 @@ mod tests {
     async fn register(state: &AppState, path: PathBuf, label: Option<&str>) -> Response {
         register_osu_folder(
             State(state.clone()),
-            Json(RegisterOsuFolderRequest {
+            Json(RegisterOsuFolder {
                 path,
                 label: label.map(str::to_owned),
             }),
@@ -366,7 +306,7 @@ mod tests {
 
         let error = register_osu_folder(
             State(state),
-            Json(RegisterOsuFolderRequest {
+            Json(RegisterOsuFolder {
                 path: empty.path().to_path_buf(),
                 label: None,
             }),
@@ -400,9 +340,9 @@ mod tests {
         let Json(updated) = update_osu_folder(
             State(state.clone()),
             RoutePath(1),
-            Json(UpdateOsuFolderRequest {
+            Json(OsuFolderChanges {
                 enabled: Some(false),
-                ..UpdateOsuFolderRequest::default()
+                ..OsuFolderChanges::default()
             }),
         )
         .await
@@ -414,9 +354,9 @@ mod tests {
         let Json(cleared) = update_osu_folder(
             State(state),
             RoutePath(1),
-            Json(UpdateOsuFolderRequest {
+            Json(OsuFolderChanges {
                 label: Some(None),
-                ..UpdateOsuFolderRequest::default()
+                ..OsuFolderChanges::default()
             }),
         )
         .await
@@ -428,9 +368,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_absent_label_and_an_explicit_null_label_differ() {
-        let absent: UpdateOsuFolderRequest =
+        let absent: OsuFolderChanges =
             serde_json::from_str(r#"{"enabled":true}"#).expect("body should parse");
-        let null = serde_json::from_str::<UpdateOsuFolderRequest>(r#"{"label":null}"#)
+        let null = serde_json::from_str::<OsuFolderChanges>(r#"{"label":null}"#)
             .expect("body should parse");
 
         assert_eq!(absent.label, None);
@@ -461,9 +401,9 @@ mod tests {
         let error = update_osu_folder(
             State(state),
             RoutePath(404),
-            Json(UpdateOsuFolderRequest {
+            Json(OsuFolderChanges {
                 enabled: Some(false),
-                ..UpdateOsuFolderRequest::default()
+                ..OsuFolderChanges::default()
             }),
         )
         .await

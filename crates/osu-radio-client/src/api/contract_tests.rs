@@ -30,8 +30,6 @@ async fn respond(bytes: Vec<u8>) -> (ApiClient, tokio::task::JoinHandle<(String,
 #[allow(clippy::too_many_lines)] // Dispatch the shared request/error matrix without splitting its operations.
 async fn call(api: &ApiClient, operation: &str) -> Result<(), ApiError> {
     match operation {
-        "sets" => api.beatmap_sets().await.map(drop),
-        "search_sets" => api.search_beatmap_sets("query").await.map(drop),
         "tracks" => api.search_tracks("query").await.map(drop),
         "user" => api.user_data().await.map(drop),
         "folders" => api.osu_folders().await.map(drop),
@@ -135,8 +133,6 @@ async fn call(api: &ApiClient, operation: &str) -> Result<(), ApiError> {
 #[allow(clippy::too_many_lines)] // Table checks every transport wrapper and exact request body.
 async fn every_http_wrapper_retains_method_path_status_and_server_error() {
     for (operation, method, path) in [
-        ("sets", "GET", "/api/beatmap-sets"),
-        ("search_sets", "GET", "/api/beatmap-sets"),
         ("tracks", "GET", "/api/tracks"),
         ("user", "GET", "/api/user-data"),
         ("folders", "GET", "/api/user-data/osu-folders"),
@@ -214,7 +210,7 @@ async fn every_http_wrapper_retains_method_path_status_and_server_error() {
         let mut request = headers.lines().next().unwrap().split_whitespace();
         assert_eq!(request.next(), Some(method), "{operation}");
         let target = request.next().unwrap();
-        if matches!(operation, "search_sets" | "tracks") {
+        if operation == "tracks" {
             assert_eq!(target, format!("{path}?q=query"));
         } else {
             assert_eq!(target, path, "{operation}");
@@ -266,7 +262,7 @@ async fn every_http_wrapper_retains_method_path_status_and_server_error() {
 }
 
 #[tokio::test]
-async fn missing_mutation_and_legacy_search_success_contracts_preserve_payloads() {
+async fn mutation_and_search_success_contracts_preserve_payloads() {
     let body = br#"{"waiting_for_check":false,"mode":"stopped","revision":17,"playback_token":23,"can_next":false,"can_previous":false}"#;
     let (api, server) = respond(response("200 OK", body)).await;
     assert!(!api.base_url().ends_with('/'));
@@ -293,15 +289,33 @@ async fn missing_mutation_and_legacy_search_success_contracts_preserve_payloads(
             assert!(body.is_empty());
         }
     }
-    let (api, server) = respond(response("200 OK", br#"[{"id":5,"audio_sources":[]}]"#)).await;
-    let sets = api.search_beatmap_sets("曲 a+b&?#").await.unwrap();
-    assert_eq!(sets.first().unwrap().id, 5);
+    let (api, server) = respond(response(
+        "200 OK",
+        br#"[{"audio_source_id":5,"mods":null,"title":"Song","title_unicode":null,"artist":"Artist","artist_unicode":null,"cover_beatmap_id":null,"difficulties":[]}]"#,
+    ))
+    .await;
+    let tracks = api.search_tracks("曲 a+b&?#").await.unwrap();
+    assert_eq!(tracks.first().unwrap().audio_source_id, 5);
     assert!(
         server
             .await
             .unwrap()
             .0
-            .starts_with("GET /api/beatmap-sets?q=%E6%9B%B2+a%2Bb%26%3F%23 HTTP/1.1\r\n")
+            .starts_with("GET /api/tracks?q=%E6%9B%B2+a%2Bb%26%3F%23 HTTP/1.1\r\n")
+    );
+}
+
+#[tokio::test]
+async fn search_tracks_encodes_extended_query_unchanged() {
+    let query = r#"title="曲" artist!=no tag:a+b%_&?# bpm>=180 bpm<181"#;
+    let encoded =
+        "q=title%3D%22%E6%9B%B2%22+artist%21%3Dno+tag%3Aa%2Bb%25_%26%3F%23+bpm%3E%3D180+bpm%3C181";
+    let (api, server) = respond(response("200 OK", b"[]")).await;
+    api.search_tracks(query).await.unwrap();
+    let (request, _) = server.await.unwrap();
+    assert!(
+        request.starts_with(&format!("GET /api/tracks?{encoded} HTTP/1.1\r\n")),
+        "{request}"
     );
 }
 

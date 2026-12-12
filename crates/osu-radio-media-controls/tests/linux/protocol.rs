@@ -24,6 +24,7 @@ use std::{
 use tokio::time::{sleep, timeout};
 
 type Result<T = ()> = std::result::Result<T, Box<dyn Error>>;
+type PropertyMap = std::collections::HashMap<String, zbus::zvariant::OwnedValue>;
 const LIMIT: Duration = Duration::from_secs(5);
 const PATH: &str = "/org/mpris/MediaPlayer2";
 const PLAYER: &str = "org.mpris.MediaPlayer2.Player";
@@ -109,32 +110,41 @@ async fn bounded<T>(future: impl Future<Output = T>) -> Result<T> {
     Ok(timeout(LIMIT, future).await?)
 }
 
-async fn connected(controls: &MediaControls) -> Result {
+async fn wait_status(
+    controls: &MediaControls,
+    mut ready: impl FnMut(&Status) -> Result<bool>,
+) -> Result {
     let mut status = controls.status();
     bounded(async {
         loop {
-            let current = status.borrow_and_update().clone();
-            match current {
-                Status::Connected => return Ok(()),
-                Status::Failed(error) => return Err(error.into()),
-                _ => status.changed().await?,
-            }
-        }
-    })
-    .await?
-}
-
-async fn failed(controls: &MediaControls) -> Result {
-    let mut status = controls.status();
-    bounded(async {
-        loop {
-            if matches!(*status.borrow_and_update(), Status::Failed(_)) {
+            if ready(&status.borrow_and_update())? {
                 return Ok(());
             }
             status.changed().await?;
         }
     })
     .await?
+}
+
+async fn connected(controls: &MediaControls) -> Result {
+    wait_status(controls, |status| match status {
+        Status::Connected => Ok(true),
+        Status::Failed(error) => Err(error.clone().into()),
+        _ => Ok(false),
+    })
+    .await
+}
+
+async fn connect_service(
+    connection: &Connection,
+    snapshot: Snapshot,
+) -> Result<(MediaControls, EventReceiver, String)> {
+    let (controls, events) = MediaControls::connect(NativeContext::Linux, snapshot)?;
+    connected(&controls).await?;
+    let services = names(connection).await?;
+    assert_eq!(services.len(), 1);
+    let name = services.into_iter().next().ok_or("MPRIS name")?;
+    Ok((controls, events, name))
 }
 
 async fn observer() -> Result<Connection> {
@@ -178,9 +188,18 @@ async fn event(events: &mut EventReceiver, expected: Event) -> Result {
     Ok(())
 }
 
+async fn call_action(
+    player: &Proxy<'_>,
+    method: &str,
+    events: &mut EventReceiver,
+    expected: Event,
+) -> Result {
+    player.call::<_, _, ()>(method, &()).await?;
+    event(events, expected).await
+}
+
 async fn metadata(player: &Proxy<'_>) -> Result<Metadata> {
-    let values: std::collections::HashMap<String, zbus::zvariant::OwnedValue> =
-        player.get_property("Metadata").await?;
+    let values: PropertyMap = player.get_property("Metadata").await?;
     let mut metadata = Metadata::new();
     for (key, value) in values {
         metadata.set_value(&key, Some(value.into()));
@@ -231,6 +250,23 @@ async fn next_signal<S: Stream + Unpin>(stream: &mut S) -> Result<S::Item> {
         .ok_or_else(|| "signal stream closed".into())
 }
 
+async fn next_property_changes(stream: &mut zbus::proxy::SignalStream<'_>) -> Result<PropertyMap> {
+    let signal = next_signal(stream).await?;
+    let (interface, values, invalidated): (String, PropertyMap, Vec<String>) =
+        signal.body().deserialize()?;
+    assert_eq!(interface, PLAYER);
+    assert!(invalidated.is_empty());
+    Ok(values)
+}
+
+fn prop<'a, T>(values: &'a PropertyMap, key: &str) -> Result<T>
+where
+    T: TryFrom<&'a zbus::zvariant::OwnedValue>,
+    T::Error: Error + 'static,
+{
+    Ok(T::try_from(values.get(key).ok_or(key)?)?)
+}
+
 async fn silent<S: Stream + Unpin>(stream: &mut S) {
     assert!(
         timeout(
@@ -240,6 +276,17 @@ async fn silent<S: Stream + Unpin>(stream: &mut S) {
         .await
         .is_err()
     );
+}
+
+async fn assert_failed_and_shutdown(
+    controls: &mut MediaControls,
+    events: &mut EventReceiver,
+) -> Result {
+    wait_status(controls, |status| Ok(matches!(status, Status::Failed(_)))).await?;
+    assert!(!controls.publish(initial()));
+    assert_eq!(bounded(events.recv()).await?, None);
+    bounded(controls.shutdown()).await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -252,16 +299,12 @@ async fn protocol_exchange() -> Result {
     let connection = observer().await?;
     let a = initial();
     let launch = a.launch.ok_or("fixture launch")?;
-    let (mut controls, mut events) = MediaControls::connect(NativeContext::Linux, a.clone())?;
-    connected(&controls).await?;
-    let services = names(&connection).await?;
-    assert_eq!(services.len(), 1);
-    let name = services.first().ok_or("MPRIS name")?;
-    let player = proxy(&connection, name, PLAYER).await?;
-    let root = proxy(&connection, name, "org.mpris.MediaPlayer2").await?;
+    let (mut controls, mut events, name) = connect_service(&connection, a.clone()).await?;
+    let player = proxy(&connection, &name, PLAYER).await?;
+    let root = proxy(&connection, &name, "org.mpris.MediaPlayer2").await?;
     assert_eq!(root.get_property::<String>("Identity").await?, "osu! radio");
     assert!(!root.get_property::<bool>("HasTrackList").await?);
-    let introspection = proxy(&connection, name, "org.freedesktop.DBus.Introspectable").await?;
+    let introspection = proxy(&connection, &name, "org.freedesktop.DBus.Introspectable").await?;
     let xml: String = introspection.call("Introspect", &()).await?;
     assert!(xml.contains(PLAYER));
     assert!(!xml.contains("interface name=\"org.mpris.MediaPlayer2.TrackList\""));
@@ -292,8 +335,7 @@ async fn protocol_exchange() -> Result {
         ("Next", Event::Next),
         ("Previous", Event::Previous),
     ] {
-        player.call::<_, _, ()>(method, &()).await?;
-        event(&mut events, expected).await?;
+        call_action(&player, method, &mut events, expected).await?;
     }
     for offset_micros in [-1_500_000_i64, i64::MIN, 7_000_001, i64::MAX] {
         player.call::<_, _, ()>("Seek", &(offset_micros,)).await?;
@@ -328,10 +370,9 @@ async fn protocol_exchange() -> Result {
             .call::<_, _, ()>("SetPosition", &(id, position))
             .await?;
     }
-    player.call::<_, _, ()>("Play", &()).await?;
-    event(&mut events, Event::Play).await?;
+    call_action(&player, "Play", &mut events, Event::Play).await?;
 
-    let properties = proxy(&connection, name, "org.freedesktop.DBus.Properties").await?;
+    let properties = proxy(&connection, &name, "org.freedesktop.DBus.Properties").await?;
     let mut changed = properties.receive_signal("PropertiesChanged").await?;
     let mut seeked = player.receive_signal("Seeked").await?;
     let mut tick = a.clone();
@@ -368,14 +409,7 @@ async fn protocol_exchange() -> Result {
     b.capabilities.next = false;
     b.capabilities.seek = false;
     assert!(controls.publish(b.clone()));
-    let signal = next_signal(&mut changed).await?;
-    let (interface, values, invalidated): (
-        String,
-        std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
-        Vec<String>,
-    ) = signal.body().deserialize()?;
-    assert_eq!(interface, PLAYER);
-    assert!(invalidated.is_empty());
+    let values = next_property_changes(&mut changed).await?;
     for key in [
         "Metadata",
         "PlaybackStatus",
@@ -386,20 +420,10 @@ async fn protocol_exchange() -> Result {
         assert!(values.contains_key(key));
     }
     assert!(!values.contains_key("Position"));
-    assert_eq!(
-        <&str>::try_from(values.get("PlaybackStatus").ok_or("status signal")?)?,
-        "Paused"
-    );
-    assert_eq!(
-        f64::try_from(values.get("Volume").ok_or("volume signal")?)?,
-        0.8
-    );
-    assert!(!bool::try_from(
-        values.get("CanGoNext").ok_or("next signal")?
-    )?);
-    assert!(!bool::try_from(
-        values.get("CanSeek").ok_or("seek signal")?
-    )?);
+    assert_eq!(prop::<&str>(&values, "PlaybackStatus")?, "Paused");
+    assert_eq!(prop::<f64>(&values, "Volume")?, 0.8);
+    assert!(!prop::<bool>(&values, "CanGoNext")?);
+    assert!(!prop::<bool>(&values, "CanSeek")?);
     let metadata_b = self::metadata(&player).await?;
     assert_ne!(metadata_b.trackid(), Some(id.clone()));
     assert!(metadata_b.title().is_none());
@@ -414,8 +438,7 @@ async fn protocol_exchange() -> Result {
     player
         .call::<_, _, ()>("SetPosition", &(id, 1_000_000_i64))
         .await?;
-    player.call::<_, _, ()>("Play", &()).await?;
-    event(&mut events, Event::Play).await?;
+    call_action(&player, "Play", &mut events, Event::Play).await?;
 
     // A failed cover leaves the current launch, metadata and transport intact.
     b.artwork = Some(Artwork {
@@ -435,8 +458,7 @@ async fn protocol_exchange() -> Result {
     let after_failure = self::metadata(&player).await?;
     assert_eq!(after_failure.title(), Some("B after failed cover"));
     assert!(after_failure.art_url().is_none());
-    player.call::<_, _, ()>("Pause", &()).await?;
-    event(&mut events, Event::Pause).await?;
+    call_action(&player, "Pause", &mut events, Event::Pause).await?;
     assert!(matches!(*controls.status().borrow(), Status::Connected));
 
     let (mut second, _) = MediaControls::connect(NativeContext::Linux, Snapshot::default())?;
@@ -460,11 +482,8 @@ async fn modes_follow_snapshot_and_requests_become_events() -> Result {
     let connection = observer().await?;
     let mut state = initial();
     state.capabilities.set_modes = false;
-    let (mut controls, mut events) = MediaControls::connect(NativeContext::Linux, state.clone())?;
-    connected(&controls).await?;
-    let services = names(&connection).await?;
-    let name = services.first().ok_or("MPRIS name")?;
-    let player = proxy(&connection, name, PLAYER).await?;
+    let (mut controls, mut events, name) = connect_service(&connection, state.clone()).await?;
+    let player = proxy(&connection, &name, PLAYER).await?;
     assert!(!player.get_property::<bool>("Shuffle").await?);
     assert_eq!(player.get_property::<String>("LoopStatus").await?, "None");
 
@@ -493,26 +512,15 @@ async fn modes_follow_snapshot_and_requests_become_events() -> Result {
     // An unknown value is rejected by the interface and queues nothing.
     assert!(player.set_property("LoopStatus", "Bogus").await.is_err());
 
-    let properties = proxy(&connection, name, "org.freedesktop.DBus.Properties").await?;
+    let properties = proxy(&connection, &name, "org.freedesktop.DBus.Properties").await?;
     let mut changed = properties.receive_signal("PropertiesChanged").await?;
     for (text, repeat) in [("Track", Repeat::One), ("Playlist", Repeat::All)] {
         state.shuffle = !state.shuffle;
         state.repeat = repeat;
         assert!(controls.publish(state.clone()));
-        let signal = next_signal(&mut changed).await?;
-        let (_, values, _): (
-            String,
-            std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
-            Vec<String>,
-        ) = signal.body().deserialize()?;
-        assert_eq!(
-            <&str>::try_from(values.get("LoopStatus").ok_or("loop signal")?)?,
-            text
-        );
-        assert_eq!(
-            bool::try_from(values.get("Shuffle").ok_or("shuffle signal")?)?,
-            state.shuffle
-        );
+        let values = next_property_changes(&mut changed).await?;
+        assert_eq!(prop::<&str>(&values, "LoopStatus")?, text);
+        assert_eq!(prop::<bool>(&values, "Shuffle")?, state.shuffle);
         assert_eq!(player.get_property::<String>("LoopStatus").await?, text);
         assert_eq!(player.get_property::<bool>("Shuffle").await?, state.shuffle);
     }
@@ -535,18 +543,14 @@ async fn rate_changes_keep_source_time_and_launch_bound_commands() -> Result {
     let connection = observer().await?;
     let mut snapshot = initial();
     let launch = snapshot.launch.ok_or("fixture launch")?;
-    let (mut controls, mut events) =
-        MediaControls::connect(NativeContext::Linux, snapshot.clone())?;
-    connected(&controls).await?;
-    let services = names(&connection).await?;
-    let name = services.first().ok_or("MPRIS name")?;
-    let player = proxy(&connection, name, PLAYER).await?;
+    let (mut controls, mut events, name) = connect_service(&connection, snapshot.clone()).await?;
+    let player = proxy(&connection, &name, PLAYER).await?;
     assert_eq!(player.get_property::<f64>("Rate").await?, 1.0);
     assert_eq!(player.get_property::<f64>("MinimumRate").await?, 0.5);
     assert_eq!(player.get_property::<f64>("MaximumRate").await?, 2.0);
     let original_metadata = metadata(&player).await?;
     let id = original_metadata.trackid().ok_or("track id")?;
-    let properties = proxy(&connection, name, "org.freedesktop.DBus.Properties").await?;
+    let properties = proxy(&connection, &name, "org.freedesktop.DBus.Properties").await?;
     let mut changed = properties.receive_signal("PropertiesChanged").await?;
     let mut seeked = player.receive_signal("Seeked").await?;
     for status in [PlaybackStatus::Playing, PlaybackStatus::Paused] {
@@ -554,18 +558,8 @@ async fn rate_changes_keep_source_time_and_launch_bound_commands() -> Result {
             snapshot.status = status;
             snapshot.rate = rate;
             assert!(controls.publish(snapshot.clone()));
-            let signal = next_signal(&mut changed).await?;
-            let (interface, values, invalidated): (
-                String,
-                std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
-                Vec<String>,
-            ) = signal.body().deserialize()?;
-            assert_eq!(interface, PLAYER);
-            assert!(invalidated.is_empty());
-            assert_eq!(
-                f64::try_from(values.get("Rate").ok_or("missing Rate change")?)?,
-                rate
-            );
+            let values = next_property_changes(&mut changed).await?;
+            assert_eq!(prop::<f64>(&values, "Rate")?, rate);
             assert!(!values.contains_key("Metadata"));
             assert!(!values.contains_key("Position"));
             assert_eq!(player.get_property::<f64>("Rate").await?, rate);
@@ -601,8 +595,7 @@ async fn rate_changes_keep_source_time_and_launch_bound_commands() -> Result {
             .await?;
             assert!(player.set_property("Rate", 1.0_f64).await.is_err());
             // A sentinel proves that OS rate writes added no command before it.
-            player.call::<_, _, ()>("Play", &()).await?;
-            event(&mut events, Event::Play).await?;
+            call_action(&player, "Play", &mut events, Event::Play).await?;
             assert_eq!(player.get_property::<f64>("Rate").await?, rate);
         }
     }
@@ -615,8 +608,7 @@ async fn rate_changes_keep_source_time_and_launch_bound_commands() -> Result {
     silent(&mut seeked).await;
     // zbus emits a property notification after a successful no-op setter too.
     player.set_property("Rate", rate).await?;
-    player.call::<_, _, ()>("Play", &()).await?;
-    event(&mut events, Event::Play).await?;
+    call_action(&player, "Play", &mut events, Event::Play).await?;
     bounded(controls.shutdown()).await?;
     assert!(names(&connection).await?.is_empty());
     Ok(())
@@ -641,13 +633,10 @@ async fn invalid_rate_fails_publication_and_acknowledges_cleanup() -> Result {
             snapshot.rate = f64::NAN;
             assert!(controls.publish(snapshot));
         }
-        failed(&controls).await?;
+        assert_failed_and_shutdown(&mut controls, &mut events).await?;
         assert!(
             matches!(&*controls.status().borrow(), Status::Failed(error) if error.to_string().contains("rate"))
         );
-        assert!(!controls.publish(initial()));
-        assert_eq!(bounded(events.recv()).await?, None);
-        bounded(controls.shutdown()).await?;
         assert!(names(&connection).await?.is_empty());
     }
     Ok(())
@@ -664,10 +653,7 @@ async fn fatal_disconnect() -> Result {
     connected(&controls).await?;
     println!("OSU_RADIO_TEST_DISCONNECT_BUS");
     std::io::stdout().flush()?;
-    failed(&controls).await?;
-    assert!(!controls.publish(initial()));
-    assert_eq!(bounded(events.recv()).await?, None);
-    bounded(controls.shutdown()).await?;
+    assert_failed_and_shutdown(&mut controls, &mut events).await?;
     sleep(Duration::from_millis(150)).await;
     assert!(matches!(*controls.status().borrow(), Status::Failed(_)));
     Ok(())
@@ -680,10 +666,7 @@ async fn unavailable_bus() -> Result {
         return Ok(());
     }
     let (mut controls, mut events) = MediaControls::connect(NativeContext::Linux, initial())?;
-    failed(&controls).await?;
-    assert_eq!(bounded(events.recv()).await?, None);
-    assert!(!controls.publish(initial()));
-    bounded(controls.shutdown()).await?;
+    assert_failed_and_shutdown(&mut controls, &mut events).await?;
     bounded(controls.shutdown()).await?;
     sleep(Duration::from_millis(150)).await;
     assert!(matches!(*controls.status().borrow(), Status::Failed(_)));

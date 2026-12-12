@@ -8,16 +8,14 @@ QtObject {
     // Context properties are installed by the native test harness after the real root loads.
     // qmllint disable unqualified
     readonly property var window: probeWindow
-    readonly property bool gallery: probeGallery
     readonly property string testCase: probeCase
     readonly property string screenshotPath: probeScreenshotPath
     readonly property string coverPath: probeCoverPath
     // qmllint enable unqualified
-    readonly property var bridge: gallery || !window ? null : window.appBridge
+    readonly property var bridge: window ? window.appBridge : null
     property int stage: 0
     property string releaseVersion: ""
     onStageChanged: console.info(testCase + " probe stage", stage)
-    property int notifications: 0
     property int rowChanges: 0
     property int resets: 0
     property int retainedResets: 0
@@ -26,7 +24,7 @@ QtObject {
     readonly property Component windowFixture: Component {
         Item {
             id: fixture
-            x: 10; y: 70; width: 1000; height: 700
+            x: 10; y: 70; width: 1000; height: 700; z: 500
             property int tabs: -1
             property int queues: 0
             property alias bar: bar
@@ -62,7 +60,7 @@ QtObject {
     readonly property Component panelFixture: Component {
         Item {
             id: fixture
-            x: 10; y: 60; width: 1000; height: 780
+            x: 10; y: 60; width: 1000; height: 780; z: 500
             property var actions: []
             property int delegatesAdded: 0
             property int delegatesRemoved: 0
@@ -71,8 +69,6 @@ QtObject {
             property alias folders: folders
             property alias playlists: playlists
             property alias queue: queue
-            property alias queueMock: fixtureQueueBridge
-            Radio.MockBridge { id: fixtureQueueBridge }
             Radio.PlaylistPane {
                 id: pane
                 width: 480; height: 740
@@ -122,7 +118,7 @@ QtObject {
     readonly property Component controlFixture: Component {
         Column {
             id: fixture
-            x: 20; y: 80; spacing: 8
+            x: 20; y: 80; spacing: 8; z: 500
             property int presses: 0
             property int toggles: 0
             property int edits: 0
@@ -188,7 +184,7 @@ QtObject {
     readonly property Component modsFixture: Component {
         Item {
             id: fixture
-            width: probe.window.width; height: probe.window.height
+            width: probe.window.width; height: probe.window.height; z: 500
             property var actions: []
             property alias opener: opener
             property alias popup: popup
@@ -213,7 +209,7 @@ QtObject {
     readonly property Component progressFixture: Component {
         Item {
             id: fixture
-            width: probe.window.width; height: probe.window.height
+            width: probe.window.width; height: probe.window.height; z: 500
             property var seeks: []
             property alias progress: progress
             property alias fade: fade
@@ -251,11 +247,6 @@ QtObject {
         { query: "   ", general: true, audio: true, individual: true, mods: true, about: true, version: true, license: true, project: true }
     ]
     readonly property TestCase input: TestCase { parent: probe.window ? probe.window.contentItem : null; when: false }
-    readonly property var mock: gallery && window ? window.galleryStore.bridge : null
-    readonly property Connections mockConnection: Connections {
-        target: probe.mock
-        function onStateJsonChanged() { probe.notifications++; }
-    }
     readonly property Connections modelConnection: Connections {
         target: probe.bridge ? probe.bridge.library.tracks : null
         ignoreUnknownSignals: true
@@ -306,68 +297,9 @@ QtObject {
         }
         return null;
     }
-    function galleryProbe(): void {
-        const original = JSON.parse(mock.stateJson);
-        mock.dispatch("galleryDisabled", "true");
-        mock.dispatch("press", "");
-        mock.dispatch("cycleFilter", "");
-        mock.dispatch("field", "blocked");
-        check(notifications === 1 && JSON.parse(mock.stateJson).gallery.presses === 0, "disabled suppression");
-        mock.dispatch("galleryDisabled", "false");
-        mock.dispatch("press", "");
-        check(notifications === 3 && JSON.parse(mock.stateJson).gallery.presses === 1, "reenable notification");
-        mock.dispatch("unknown", "");
-        check(notifications === 3, "unknown actions must not notify");
-        check(original.gallery.presses === 0, "gallery starts clean");
-        const last = original.gallery.menu_items.length - 1;
-        mock.dispatch("menuQuery", original.gallery.menu_items[last]);
-        const menu = findChild(window.contentItem, "searchableMenu");
-        check(menu.entries.length === 1 && menu.entries[0].index === last, "gallery search retains original menu index");
-        menu.choose(0);
-        check(JSON.parse(mock.stateJson).gallery.menu_selected === last, "gallery menu value role uses original index");
-        check(window.objectName === "galleryWindow", "standalone gallery root");
-        for (const name of ["demoContextButton", "demoConfirmButton", "demoToastButton", "demoTipButton"])
-            check(findChild(window.contentItem, name) !== null, "gallery shows the " + name + " feedback demo");
-        check(findChild(window.contentItem, "demoContextButton").data.some(o => o.objectName === "demoContextMenu"), "gallery feedback demo includes a context menu");
-        const settingsTab = findChild(window.contentItem, "settingsButton");
-        check(settingsTab.text === "Settings" && !settingsTab.enabled, "gallery exposes an unavailable Settings tab");
-        const sortMenu = findChild(window.contentItem, "demoTrackSortMenu");
-        const selectedId = JSON.parse(mock.stateJson).tracks[JSON.parse(mock.stateJson).selected].id;
-        sortMenu.choose(1);
-        let sorted = JSON.parse(mock.stateJson);
-        check(sortMenu.currentIndex === 1 && sorted.tracks[0].artist === "Creepy Nuts", "gallery artist sort uses shared mock action");
-        check(sorted.tracks[sorted.selected].id === selectedId, "gallery sorting retains selection by ID");
-        sortMenu.choose(2);
-        check(sortMenu.currentIndex === 2, "gallery recent mode");
-        sortMenu.choose(0);
-        sorted = JSON.parse(mock.stateJson);
-        check(sorted.tracks[0].title === "Alice" && sorted.tracks[sorted.selected].id === selectedId, "gallery default title sort restored");
-        const field = findChild(window.contentItem, "galleryField");
-        field.forceActiveFocus();
-        input.keyClick(Qt.Key_A, Qt.ControlModifier, 0);
-        input.keyClick(Qt.Key_Backspace, Qt.NoModifier, 0);
-        input.keyClick(Qt.Key_A, Qt.NoModifier, 0);
-        check(JSON.parse(mock.stateJson).gallery.field === "a", "gallery field edits reach the store");
-        const tag = textChild(window.contentItem, "Electronic");
-        const oldTag = JSON.parse(mock.stateJson).gallery.tag;
-        tag.forceActiveFocus(); input.keyClick(Qt.Key_Space, Qt.NoModifier, 0);
-        check(JSON.parse(mock.stateJson).gallery.tag !== oldTag, "gallery tag activates the shared action");
-        const button = textChild(window.contentItem, "Accent");
-        const oldPresses = JSON.parse(mock.stateJson).gallery.presses;
-        button.forceActiveFocus(); input.keyClick(Qt.Key_Space, Qt.NoModifier, 0);
-        check(JSON.parse(mock.stateJson).gallery.presses === oldPresses + 1, "gallery button reaches the shared action");
-        const toggle = findChild(window.contentItem, "globalDisable");
-        toggle.forceActiveFocus(); input.keyClick(Qt.Key_Space, Qt.NoModifier, 0);
-        check(!field.enabled && !button.enabled && JSON.parse(mock.stateJson).gallery.disabled, "gallery switch disables its real control subtree");
-        toggle.forceActiveFocus(); input.keyClick(Qt.Key_Space, Qt.NoModifier, 0);
-        check(field.enabled && button.enabled && !JSON.parse(mock.stateJson).gallery.disabled, "gallery controls reenable through the UI");
-        const opener = findChild(window.contentItem, "openModal");
-        opener.forceActiveFocus();
-        opener.clicked();
-        stage = 10;
-    }
     function controlsProbe(): void {
         if (stage === 0) {
+            if (window.applicationScene) window.applicationScene.visible = false;
             controls = controlFixture.createObject(window.contentItem);
             check(controls !== null, "create production controls in the offline root");
             stage = 1;
@@ -480,6 +412,10 @@ QtObject {
             stage = 3;
             return;
         }
+        if (stage === 4) {
+            watcherProbe();
+            return;
+        }
         check(c.material.sourceOrigin.x === c.x + 12 && findChild(c.material, "materialForeground").width === 140, "material capture and foreground update after layout changes");
         const tint = c.material.children.find(child => child.border !== undefined
             && child.border.color.toString() === Radio.Theme.border.toString());
@@ -496,18 +432,11 @@ QtObject {
         const icon = c.children.find(child => child.name === "search");
         check(icon.implicitWidth === 32 && icon.implicitHeight === 32 && !icon.children[0].enabled
             && icon.children[0].icon.source.toString().endsWith("/search.svg"), "decorative icon preserves size and native source");
-        window.galleryStore.send("field", 0);
-        check(window.galleryStore.state.gallery.field === "0", "Store stringifies numeric zero");
-        window.galleryStore.send("field", false);
-        check(window.galleryStore.state.gallery.field === "false", "Store stringifies false");
-        window.galleryStore.send("field", "日本語 / Поле");
-        check(window.galleryStore.state.gallery.field === "日本語 / Поле", "Store retains Unicode");
-        window.galleryStore.send("field");
-        check(window.galleryStore.state.gallery.field === "", "Store omitted value maps to an empty payload");
-        finish();
+        stage = 4;
     }
     function menuModalProbe(): void {
         if (stage === 0) {
+            if (window.applicationScene) window.applicationScene.visible = false;
             controls = controlFixture.createObject(window.contentItem);
             check(controls !== null, "create menu/modal fixture");
             const menu = controls.menu;
@@ -679,6 +608,7 @@ QtObject {
     }
     function modsProbe(): void {
         if (stage === 0) {
+            if (window.applicationScene) window.applicationScene.visible = false;
             window.width = 1024; window.height = 640;
             controls = modsFixture.createObject(window.contentItem);
             check(controls !== null, "create offline mods fixture");
@@ -854,6 +784,7 @@ QtObject {
     }
     function windowProbe(): void {
         if (stage === 0) {
+            if (window.applicationScene) window.applicationScene.visible = false;
             controls = windowFixture.createObject(window.contentItem);
             check(controls !== null, "create title-bar fixture");
             stage = 1; return;
@@ -911,13 +842,8 @@ QtObject {
         input.mouseClick(minimize);
         check(fake.visibility === Window.Minimized, "minimize routes to the window");
         fake.showNormal();
-        bar.gallery = true;
-        check(!queue.visible && !findChild(bar, "settingsButton").enabled
-            && findChild(bar, "songsTabButton").text === "Components", "gallery removes live-only window controls");
-        input.mouseClick(findChild(bar, "settingsButton"));
-        check(c.tabs === 2, "gallery Settings remains unavailable");
         input.mouseClick(findChild(bar, "songsTabButton"));
-        check(c.tabs === 0, "Components navigation retains the Songs index");
+        check(c.tabs === 0, "Songs navigation selects the Songs index");
         input.mouseClick(close);
         check(fake.closes === 1, "close routes to the window");
         const indicator = findChild(bar, "tabIndicator");
@@ -937,6 +863,8 @@ QtObject {
     }
     function panelProbe(): void {
         if (stage === 0) {
+            if (!bridge.connected || bridge.library.libraryLoading) return;
+            if (window.applicationScene) window.applicationScene.visible = false;
             controls = panelFixture.createObject(window.contentItem);
             check(controls !== null, "create composed panels");
             controls.pane.editorOpen = true;
@@ -1106,19 +1034,20 @@ QtObject {
             input.mouseClick(findChild(c.queue.contentItem, "queueRetryButton"));
             check(c.actions.includes("queue-retry"), "queue retry forwards to the owner");
             c.queue.message = "";
-            c.queue.tracks = c.queueMock.queueModel;
+            bridge.queue.setQueueVisible(true);
+            c.queue.tracks = bridge.queue.tracks;
             stage = 13; break;
         case 13:
-            if (c.queue.liveDelegates !== 5) return;
+            if (bridge.queue.queueLoading || c.queue.liveDelegates !== 5) return;
             check(c.viewportChanges > 0 && c.queue.mediaDelegates.some(row => row.entryId === "1")
                 && c.queue.mediaDelegates.some(row => row.entryId === "3"), "queue retains duplicate entries and registers viewport demand");
             check(queueSections(c.queue).join() === "HISTORY,NOW PLAYING,UP NEXT", "queue shows history, current and upcoming sections");
             check(findChild(c.queue.contentItem, "queueLeft").text === "· 3 left", "queue header counts upcoming rows only");
             check(findChild(c.queue.contentItem, "queueClearUpcoming") && findChild(c.queue.contentItem, "queueClearAll"), "header keeps both clear actions");
             queueSectionDropChecks(c);
-            c.queueMock.dispatch("queueClearAll", ""); stage = 14; break;
+            bridge.queue.clearAll(); stage = 14; break;
         case 14:
-            if (c.queue.liveDelegates !== 0) return;
+            if (bridge.queue.queueBusy || c.queue.liveDelegates !== 0) return;
             check(findChild(c.queue.contentItem, "queueStatus").text === "Queue is empty", "queue shrink releases delegates and restores empty state");
             check(queueSections(c.queue).length === 0 && !findChild(c.queue.contentItem, "queueLeft").visible, "empty queue has no sections or counter");
             input.mouseClick(findChild(c.queue.contentItem, "queueCloseButton"));
@@ -1131,253 +1060,6 @@ QtObject {
     function contained(content: var, item: var): bool {
         while (item) { if (item === content) return true; item = item.parent; }
         return false;
-    }
-    function galleryModalProbe(): void {
-        const dialog = findChild(window.contentItem, "playlistDialog");
-        const folderDialog = findChild(window.contentItem, "folderSelectionDialog");
-        switch (stage) {
-        case 10:
-            if (!dialog.opened) return;
-            check(contained(dialog.contentItem, window.activeFocusItem), "modal initial focus");
-            for (let i = 0; i < 10; ++i) {
-                input.keyClick(Qt.Key_Tab, Qt.NoModifier, 0);
-                check(contained(dialog.contentItem, window.activeFocusItem), "Tab contained in modal");
-                input.keyClick(Qt.Key_Tab, Qt.ShiftModifier, 0);
-                check(contained(dialog.contentItem, window.activeFocusItem), "Shift+Tab contained in modal");
-            }
-            input.keyClick(Qt.Key_Escape, Qt.NoModifier, 0);
-            stage = 11;
-            break;
-        case 11:
-            if (dialog.visible) return;
-            check(findChild(window.contentItem, "openModal").activeFocus, "modal restores opener focus");
-            dialog.open();
-            stage = 12;
-            break;
-        case 12:
-            if (!dialog.opened) return;
-            input.mouseClick(window.contentItem, 4, 120, Qt.LeftButton, Qt.NoModifier, 0);
-            stage = 13;
-            break;
-        case 13:
-            if (dialog.visible) return;
-            findChild(window.contentItem, "openFolderModal").clicked();
-            stage = 14;
-            break;
-        case 14:
-            if (!folderDialog.opened) return;
-            check(folderDialog.width === 740 && folderDialog.height === 620, "reference modal proportions");
-            window.width = 1024;
-            window.height = 640;
-            mock.dispatch("folderToggle", "/demo/osu/1/marker");
-            mock.dispatch("folderToggle", "/demo/osu/2/marker");
-            mock.dispatch("folderApply", "");
-            stage = 15;
-            break;
-        case 15:
-            check(folderDialog.width <= window.width - 48 && folderDialog.height <= window.height - 48, "responsive modal fits window");
-            check(folderDialog.rows[1].registered && folderDialog.rows[1].action === "", "gallery successful sibling saved");
-            check(folderDialog.rows[2].action === "add" && folderDialog.rows[2].error.length > 0, "gallery failed sibling retained");
-            if (screenshotPath.length > 0) {
-                input.grabImage(window.contentItem).save(screenshotPath);
-            }
-            mock.dispatch("folderApply", "");
-            folderDialog.close();
-            stage = 16;
-            break;
-        case 16: {
-            if (folderDialog.visible) return;
-            findChild(window.contentItem, "demoOpenPlaylists").clicked();
-            check(window.selectedTab === 1, "gallery has a separate playlists tab");
-            const pane = findChild(window.contentItem, "demoPlaylistPane");
-            check(pane.activeId === -1 && pane.playlists.length === 1 && pane.playlists[0].itemCount === 3,
-                "gallery list counts unavailable entries");
-            pane.searchEdited("no-playlist-matches");
-            stage = 161;
-            break;
-        }
-        case 161: {
-            const pane = findChild(window.contentItem, "demoPlaylistPane");
-            const list = findChild(pane, "playlistList");
-            if (list.count !== 0) return;
-            check(pane.playlists.length === 0 && JSON.parse(mock.stateJson).playlists.playlists.length === 1,
-                "gallery search filters actual list and preserves summary collection");
-            pane.searchEdited("Evening");
-            stage = 162;
-            break;
-        }
-        case 162: {
-            const pane = findChild(window.contentItem, "demoPlaylistPane");
-            const list = findChild(pane, "playlistList");
-            if (list.count !== 1 || !list.itemAtIndex(0)) return;
-            check(list.itemAtIndex(0).modelData.name === "Evening", "gallery query matches visible playlist card");
-            pane.searchEdited("");
-            if (screenshotPath.length > 0) input.grabImage(window.contentItem).save(screenshotPath + ".playlists-list.png");
-            findChild(list.itemAtIndex(0), "playlistActionsButton").clicked();
-            stage = 163;
-            break;
-        }
-        case 163: {
-            const pane = findChild(window.contentItem, "demoPlaylistPane");
-            const card = findChild(pane, "playlistList").itemAtIndex(0);
-            const menu = findChild(card, "playlistActionsMenu");
-            if (!menu.opened) return;
-            check(menu.count === 3 && menu.itemAt(0).text === "Add to queue"
-                && menu.itemAt(1).text === "Edit" && menu.itemAt(2).text === "Delete", "playlist menu action order");
-            check(menu.width === 252 && menu.background.radius === 12, "rounded playlist menu proportions");
-            check(menu.itemAt(0).iconName === "add-to-queue" && menu.itemAt(1).iconName === "playlist-edit"
-                && menu.itemAt(2).iconName === "playlist-delete", "supplied trailing icons");
-            check(menu.itemAt(2).foreground.toString() === "#ed6666", "Delete is red");
-            if (screenshotPath.length > 0) input.grabImage(window.contentItem).save(screenshotPath + ".playlist-actions.png");
-            input.keyClick(Qt.Key_Return, Qt.NoModifier, 0);
-            stage = 164;
-            break;
-        }
-        case 164: {
-            const pane = findChild(window.contentItem, "demoPlaylistPane");
-            const card = findChild(pane, "playlistList").itemAtIndex(0);
-            if (findChild(card, "playlistActionsMenu").visible) return;
-            check(JSON.parse(mock.stateJson).queue.entries.length > 5 && JSON.parse(mock.stateJson).queue.mode === "paused", "Add to queue appends in memory without starting music");
-            check(findChild(card, "playlistActionsButton").activeFocus, "menu restores focus to three dots");
-            card.forceActiveFocus();
-            input.keyClick(Qt.Key_F10, Qt.ShiftModifier, 0);
-            stage = 165;
-            break;
-        }
-        case 165: {
-            const pane = findChild(window.contentItem, "demoPlaylistPane");
-            const menu = findChild(findChild(pane, "playlistList").itemAtIndex(0), "playlistActionsMenu");
-            if (!menu.opened) return;
-            input.keyClick(Qt.Key_Down, Qt.NoModifier, 0);
-            input.keyClick(Qt.Key_Return, Qt.NoModifier, 0);
-            check(pane.editorOpen && pane.editorId === 1, "Edit opens the selected playlist editor");
-            pane.cancelRequested();
-            pane.selectRequested(1);
-            stage = 17;
-            break;
-        }
-        case 17: {
-            const pane = findChild(window.contentItem, "demoPlaylistPane");
-            const view = JSON.parse(mock.stateJson).playlists;
-            if (pane.tracksList.count !== 3) return;
-            check(view.active.items[0].audio_source_id === view.active.items[1].audio_source_id, "separate demo difficulties share audio");
-            check(view.active.items[2].audio_source_id === null, "demo unavailable membership");
-            if (screenshotPath.length > 0) input.grabImage(window.contentItem).save(screenshotPath + ".playlist-detail.png");
-            pane.selectRequested(-1);
-            pane.createRequested();
-            pane.nameEdited(" New ");
-            pane.coverRequested();
-            check(JSON.parse(mock.stateJson).playlist_cover_present, "gallery cover choice previews in inline editor");
-            pane.coverResetRequested();
-            check(!JSON.parse(mock.stateJson).playlist_cover_present, "gallery cover reset");
-            pane.coverRequested();
-            pane.saveRequested();
-            check(JSON.parse(mock.stateJson).playlists.playlists.length === 2 && !pane.editorOpen, "offline create closes inline card");
-            pane.editRequested(2);
-            check(!JSON.parse(mock.stateJson).playlist_cover_present && pane.editorArtworkUrl.toString().length > 0,
-                "gallery editor previews saved cover without a new draft");
-            pane.coverResetRequested();
-            check(pane.editorArtworkUrl.toString().length === 0, "gallery reset hides saved cover preview");
-            pane.cancelRequested();
-            pane.editRequested(2);
-            check(pane.editorArtworkUrl.toString().length > 0, "cancelled reset preserves saved cover on reopening");
-            pane.cancelRequested();
-            mock.dispatch("playlistAddOpen", "");
-            stage = 18;
-            break;
-        }
-        case 18: {
-            const playlists = findChild(window.contentItem, "demoPlaylistsDialog");
-            if (!playlists.opened || !playlists.adding) return;
-            check(contained(playlists.contentItem, window.activeFocusItem), "add modal focus");
-            check(playlists.candidates.length === 2, "add modal shows concrete difficulties");
-            playlists.targetRequested(2);
-            playlists.difficultyRequested(1);
-            check(!playlists.candidates[0].checked && playlists.candidates[1].checked, "difficulty checkbox selection");
-            playlists.addRequested();
-            mock.dispatch("playlistSelect", "2");
-            stage = 19;
-            break;
-        }
-        case 19: {
-            const pane = findChild(window.contentItem, "demoPlaylistPane");
-            if (pane.tracksList.count !== 1) return;
-            const view = JSON.parse(mock.stateJson).playlists;
-            check(view.active.items.length === 1 && view.active.items[0].difficulty_name === "Hard", "only selected difficulty is added");
-            const card = pane.tracksList.itemAtIndex(0);
-            if (!card) return;
-            card.forceActiveFocus();
-            input.keyClick(Qt.Key_F10, Qt.ShiftModifier, 0);
-            stage = 20;
-            break;
-        }
-        case 20: {
-            const pane = findChild(window.contentItem, "demoPlaylistPane");
-            const card = pane.tracksList.itemAtIndex(0);
-            if (!card) return;
-            const menu = findChild(card, "playlistItemMenu");
-            if (!menu.opened) return;
-            const frame = card.background.children[card.background.children.length - 1];
-            const wasSelected = card.selected;
-            Radio.Theme.motion = false;
-            card.selected = true;
-            check(frame.border.color.toString() === Radio.Theme.accent.toString() && frame.border.width === (card.activeFocus ? 2 : 1), "selected playlist card uses the shared accent frame");
-            card.selected = wasSelected;
-            Radio.Theme.motion = true;
-            const menuOrigin = menu.contentItem.mapToItem(window.contentItem, 0, 0);
-            const cardOrigin = card.mapToItem(window.contentItem, 0, 0);
-            check(Math.abs(menuOrigin.x - cardOrigin.x) < 20, "keyboard removal menu is anchored to its card");
-            check(contained(menu.contentItem, window.activeFocusItem), "removal menu receives keyboard focus");
-            findChild(card, "removePlaylistTrack").forceActiveFocus();
-            input.keyClick(Qt.Key_Return, Qt.NoModifier, 0);
-            stage = 21;
-            break;
-        }
-        case 21: {
-            const pane = findChild(window.contentItem, "demoPlaylistPane");
-            if (pane.tracksList.count !== 0) return;
-            check(JSON.parse(mock.stateJson).playlists.active.items.length === 0, "keyboard context menu removes difficulty");
-            pane.selectRequested(-1);
-            stage = 22;
-            break;
-        }
-        case 22: {
-            const pane = findChild(window.contentItem, "demoPlaylistPane");
-            const card = findChild(pane, "playlistList").itemAtIndex(1);
-            if (!card) return;
-            card.forceActiveFocus();
-            input.keyClick(Qt.Key_F10, Qt.ShiftModifier, 0);
-            stage = 23;
-            break;
-        }
-        case 23: {
-            const pane = findChild(window.contentItem, "demoPlaylistPane");
-            const menu = findChild(findChild(pane, "playlistList").itemAtIndex(1), "playlistActionsMenu");
-            if (!menu.opened) return;
-            check(!menu.itemAt(0).enabled && menu.currentIndex === 1, "empty playlist skips Add to queue");
-            input.keyClick(Qt.Key_Down, Qt.NoModifier, 0);
-            input.keyClick(Qt.Key_Return, Qt.NoModifier, 0);
-            stage = 24;
-            break;
-        }
-        case 24: {
-            const pane = findChild(window.contentItem, "demoPlaylistPane");
-            const dialog = findChild(window.contentItem, "confirmDialog");
-            if (!dialog.opened) return;
-            check(pane.playlists.length === 2 && dialog.title.startsWith("Delete “"), "Delete asks first and names the playlist");
-            input.mouseClick(findChild(dialog, "confirmAccept"));
-            stage = 25;
-            break;
-        }
-        case 25: {
-            const pane = findChild(window.contentItem, "demoPlaylistPane");
-            if (pane.playlists.length !== 1) return;
-            check(pane.playlists[0].id === 1, "Delete removes the selected playlist");
-            check(findChild(window.contentItem, "toast").text === "Playlist deleted", "Delete confirms with a toast");
-            finish();
-            break;
-        }
-        }
     }
     function folderProbe(): void {
         if (!bridge.connected || bridge.settings.foldersLoading || bridge.library.libraryLoading) return;
@@ -1668,6 +1350,40 @@ QtObject {
             break;
         case 5:
             check((window.selectedTab === 1 ? bridge.playlists.tracks.trackCount : bridge.library.tracks.trackCount) === 3 && bridge.player.selectedAudioId === 42, "clear restores library and selection");
+            finish();
+            break;
+        }
+    }
+    function realSearchProbe(): void {
+        if (!bridge.connected || bridge.library.libraryLoading) return;
+        const search = findChild(window.contentItem, "songSearch");
+        const list = findChild(window.contentItem, "songList");
+        switch (stage) {
+        case 0:
+            if (bridge.library.tracks.trackCount !== 3) return;
+            bridge.library.selectTrack(1);
+            findChild(window.contentItem, "trackSortMenu").choose(1);
+            stage = 1;
+            break;
+        case 1:
+            if (bridge.library.trackSortIndex !== 1 || bridge.player.selectedAudioId !== 1 || !list.itemAtIndex(2)) return;
+            check(list.itemAtIndex(0).audioId === 2 && list.itemAtIndex(1).audioId === 1 && list.itemAtIndex(2).audioId === 3, "real backend artist order");
+            search.text = 'artist="xi" freedom';
+            stage = 2;
+            break;
+        case 2:
+            if (bridge.library.tracks.trackCount !== 1 || !list.itemAtIndex(0) || list.itemAtIndex(0).audioId !== 1) return;
+            check(bridge.player.selectedAudioId === 1 && bridge.library.trackSortIndex === 1, "filtered selection and sort retained");
+            check(list.itemAtIndex(0).subtitle.includes("Easy") && list.itemAtIndex(0).subtitle.includes("Hard"), "all difficulties returned");
+            check(bridge.player.currentAudioId === -1 && bridge.player.loadingAudioId === -1, "search starts no playback");
+            findChild(search, "clearSearchButton").clicked();
+            stage = 3;
+            break;
+        case 3:
+            if (bridge.library.tracks.trackCount !== 3 || !list.itemAtIndex(2)) return;
+            check(search.text === "" && bridge.library.trackSortIndex === 1 && bridge.player.selectedAudioId === 1, "clear retains sort and selection");
+            check(list.itemAtIndex(0).audioId === 2 && list.itemAtIndex(1).audioId === 1 && list.itemAtIndex(2).audioId === 3, "clear restores artist order");
+            check(bridge.player.currentAudioId === -1 && bridge.player.loadingAudioId === -1, "clear starts no playback");
             finish();
             break;
         }
@@ -2019,6 +1735,7 @@ QtObject {
     }
     function progressProbe(): void {
         if (stage === 0) {
+            if (window.applicationScene) window.applicationScene.visible = false;
             window.width = 1024; window.height = 640;
             controls = progressFixture.createObject(window.contentItem);
             check(controls !== null, "create offline progress fixture");
@@ -2090,59 +1807,6 @@ QtObject {
             c.fade.source = "";
             check(c.fade.previous.toString() === "" && c.fade.progress === 1, "clearing drops the old image at once");
             finish(); break;
-        }
-    }
-    function galleryModsProbe(): void {
-        const store = window.galleryStore;
-        const button = findChild(window.contentItem, "galleryModsButton");
-        const popup = findChild(window.contentItem, "galleryModsPopup");
-        const mods = () => store.state.mods.mode + ":" + store.state.mods.speed_percent + ":" + store.state.mods.adjust_pitch;
-        const control = name => findChild(popup.contentItem, name);
-        switch (stage) {
-        case 0:
-            check(mods() === "none:100:false" && store.state.mods.available && !store.state.mods.individual, "gallery starts without mods");
-            button.forceActiveFocus(); button.clicked(); stage = 1; break;
-        case 1:
-            if (!popup.opened) return;
-            check(control("modsDtButton").activeFocus && popup.available, "gallery popup opens on the shared state");
-            input.keyClick(Qt.Key_D, Qt.NoModifier, 0);
-            check(mods() === "dt:150:false" && popup.mode === "dt" && popup.speedPercent === 150, "D selects DT through the shared mock rules");
-            input.keyClick(Qt.Key_D, Qt.NoModifier, 0);
-            check(mods() === "dt:150:true" && control("modsDtButton").text === "NC (D)", "second D is NC at the same speed");
-            const speed = control("modsSpeedSlider");
-            speed.value = 120; speed.moved();
-            check(mods() === "dt:120:true", "NC keeps its own speed");
-            input.keyClick(Qt.Key_D, Qt.NoModifier, 0);
-            check(mods() === "none:100:false", "third D clears mods");
-            input.keyClick(Qt.Key_E, Qt.NoModifier, 0);
-            check(mods() === "ht:75:false", "E selects HT");
-            input.mouseClick(control("modsPitchSwitch"));
-            check(mods() === "ht:75:true", "mouse pitch uses the same command");
-            input.mouseClick(control("modsClearButton"));
-            check(mods() === "none:100:false", "mouse Clear uses the same command");
-            input.keyClick(Qt.Key_E, Qt.NoModifier, 0);
-            input.keyClick(Qt.Key_Escape, Qt.NoModifier, 0);
-            stage = 2; break;
-        case 2:
-            if (popup.visible) return;
-            check(mods() === "ht:75:false", "closing keeps the edit");
-            input.keyClick(Qt.Key_D, Qt.NoModifier, 0);
-            check(mods() === "ht:75:false", "a closed popup ignores D");
-            button.clicked();
-            stage = 3; break;
-        case 3: {
-            if (!popup.opened) return;
-            store.send("modsIndividual", true);
-            check(store.state.mods.individual && mods() === "none:100:false", "individual mode does not inherit the shared profile");
-            stage = 4; break;
-        }
-        case 4: {
-            if (popup.visible) return;
-            const before = mods();
-            store.send("modsCycleDt");
-            check(mods() === before, "an edit after the popup ended is rejected");
-            finish(); break;
-        }
         }
     }
     function modsLiveProbe(): void {
@@ -2252,7 +1916,7 @@ QtObject {
         c.queue.updateDrop(at(cards[1], 45));
         const before = c.actions.length;
         c.queue.dropDrag();
-        check(c.actions.length === before + 1 && c.actions[before] === "queue-move:" + cards[0].entryId + ">" + c.queueMock.queueModel.entryIdAt(2), "drop between sections sends one move with the exact anchor");
+        check(c.actions.length === before + 1 && c.actions[before] === "queue-move:" + cards[0].entryId + ">" + c.queue.tracks.entryIdAt(2), "drop between sections sends one move with the exact anchor");
         cards[2].forceActiveFocus();
         input.keyClick(Qt.Key_Return, Qt.NoModifier, 0);
         input.keyClick(Qt.Key_Delete, Qt.NoModifier, 0);
@@ -2347,115 +2011,7 @@ QtObject {
         target: probe.bridge ? probe.bridge.queue.tracks : null
         function onModelReset(): void { probe.queueResets++; }
     }
-    function galleryQueueProbe(): void {
-        const panel = findChild(window.contentItem, "galleryQueuePanel");
-        const list = findChild(panel.contentItem, "queueScroll");
-        const store = window.galleryStore;
-        switch (stage) {
-        case 0:
-            // Offline modes: the mock store applies synchronously and the shared buttons follow it.
-            const shuffle = findChild(window.contentItem, "galleryShuffleButton");
-            const repeat = findChild(window.contentItem, "galleryRepeatButton");
-            check(shuffle.enabled && repeat.enabled && shuffle.accessibleName === "Shuffle: off" && repeat.accessibleName === "Repeat: off" && repeat.iconName === "repeat-2",
-                "offline modes start off");
-            shuffle.clicked();
-            check(shuffle.accessibleName === "Shuffle: on" && shuffle.foreground === Radio.Theme.accent, "offline shuffle toggles");
-            for (const [mode, icon] of [["all", "repeat-2"], ["one", "repeat-1"], ["off", "repeat-2"]]) {
-                repeat.clicked();
-                check(repeat.accessibleName === "Repeat: " + mode && repeat.iconName === icon, "offline repeat cycles to " + mode);
-            }
-            shuffle.clicked();
-            check(shuffle.accessibleName === "Shuffle: off", "offline shuffle toggles back");
-            findChild(window.contentItem, "galleryQueueButton").forceActiveFocus();
-            findChild(window.contentItem, "galleryQueueButton").clicked(); stage = 1; break;
-        case 1:
-            if (!panel.opened || list.count !== 5) return;
-            check(list.itemAtIndex(0).model.isPast && list.itemAtIndex(1).model.isCurrent, "offline model shows history/current");
-            check(list.itemAtIndex(0).audioId === list.itemAtIndex(2).audioId && list.itemAtIndex(0).entryId !== list.itemAtIndex(2).entryId, "offline duplicates have independent IDs");
-            list.itemAtIndex(0).forceActiveFocus(); input.keyClick(Qt.Key_Space, Qt.NoModifier, 0);
-            check(store.state.queue.current_entry_id === "1" && list.count === 5, "offline Play past reuses entry");
-            list.itemAtIndex(3).forceActiveFocus(); input.keyClick(Qt.Key_Return, Qt.NoModifier, 0);
-            check(store.state.queue.waiting_for_check, "offline checking waits");
-            store.send("queuePlay", "5");
-            check(panel.message.length > 0 && list.count === 5, "offline errors retain confirmed list");
-            findChild(panel.contentItem, "queueRetryButton").clicked();
-            check(panel.message.length === 0 && store.state.queue.current_entry_id === "4", "offline refresh clears error without Play");
-            findChild(list.itemAtIndex(4), "queueRemoveEntry").clicked();
-            check(list.count === 4 && store.state.queue.current_entry_id === "4", "offline unavailable removal keeps current");
-            list.itemAtIndex(2).forceActiveFocus(); input.keyClick(Qt.Key_Up, Qt.ControlModifier, 0);
-            check(store.queueModel.entryIdAt(1) === "3", "offline keyboard move by ID");
-            confirmTarget = findChild(window.contentItem, "confirmDialog");
-            galleryCount = list.count;
-            findChild(panel.contentItem, "queueClearUpcoming").clicked();
-            check(findChild(window.contentItem, "toast").text === "Upcoming cleared" && findChild(window.contentItem, "toast").visible, "Clear upcoming acts at once with a toast and no dialog");
-            check(!confirmTarget.visible && confirmations === 0, "Clear upcoming asks nothing");
-            galleryCount = list.count;
-            findChild(panel.contentItem, "queueClearAll").clicked(); stage = 20; break;
-        case 20:
-            if (!confirmTarget.opened) return;
-            check(window.activeFocusItem === findChild(confirmTarget, "confirmCancel"), "Cancel holds the initial focus");
-            check(list.count === galleryCount && findChild(confirmTarget, "confirmMessage").text.includes("stops playback"), "Clear all waits for confirmation and states what it does");
-            input.keyClick(Qt.Key_Escape, Qt.NoModifier, 0); stage = 21; break;
-        case 21:
-            if (confirmTarget.visible) return;
-            check(confirmations === 0 && list.count === galleryCount && panel.visible, "Escape dismisses the dialog without clearing");
-            findChild(panel.contentItem, "queueClearAll").clicked(); stage = 22; break;
-        case 22:
-            if (!confirmTarget.opened) return;
-            input.mouseClick(findChild(confirmTarget, "confirmCancel")); stage = 23; break;
-        case 23:
-            if (confirmTarget.visible) return;
-            check(confirmations === 0 && list.count === galleryCount, "Cancel does not clear");
-            findChild(panel.contentItem, "queueClearAll").clicked(); stage = 24; break;
-        case 24:
-            if (!confirmTarget.opened) return;
-            input.mouseClick(window.contentItem, 4, 4, Qt.LeftButton, Qt.NoModifier, 0); stage = 25; break;
-        case 25:
-            if (confirmTarget.visible) return;
-            check(confirmations === 0 && list.count === galleryCount, "A click outside dismisses without clearing");
-            findChild(panel.contentItem, "queueClearAll").clicked(); stage = 26; break;
-        case 26:
-            if (!confirmTarget.opened) return;
-            toastShownAt = Date.now();
-            input.mouseClick(findChild(confirmTarget, "confirmAccept")); stage = 27; break;
-        case 27:
-            if (confirmTarget.visible) return;
-            check(confirmations === 1 && list.count === 0, "Confirm clears exactly once");
-            check(findChild(window.contentItem, "toast").text === "Queue cleared", "Clear all shows its toast");
-            panel.close(); stage = 2; break;
-        case 2:
-            if (panel.visible) return;
-            check(findChild(window.contentItem, "galleryQueueButton").activeFocus, "offline focus returns");
-            stage = 30; break;
-        case 30: {
-            const toast = findChild(window.contentItem, "toast");
-            if (toast.visible) return;
-            const elapsed = Date.now() - toastShownAt;
-            check(elapsed >= 1000 && elapsed < 2500, "toast stays about one second: " + elapsed + " ms");
-            toast.show("one"); toastShownAt = Date.now(); stage = 31; break;
-        }
-        case 31:
-            if (Date.now() - toastShownAt < 600) return;
-            findChild(window.contentItem, "toast").show("two"); toastRestartedAt = Date.now(); stage = 32; break;
-        case 32: {
-            const toast = findChild(window.contentItem, "toast");
-            if (toast.visible) return;
-            check(toast.text === "two" && Date.now() - toastShownAt >= 1550 && Date.now() - toastRestartedAt >= 1000, "a new call restarts the timer");
-            stage = 33; break;
-        }
-        case 33:
-            watcherProbe(); break;
-        }
-    }
-    property var confirmTarget: null
-    property int confirmations: 0
-    property int galleryCount: 0
     property double toastShownAt: 0
-    property double toastRestartedAt: 0
-    readonly property Connections confirmConnection: Connections {
-        target: probe.confirmTarget
-        function onConfirmed(): void { probe.confirmations++; }
-    }
     // Busy and message change in separate notifications; success needs a rise, a fall and no error.
     readonly property Radio.OperationWatcher watcher: Radio.OperationWatcher {}
     property var watched: []
@@ -2483,70 +2039,6 @@ QtObject {
         case 4:
             if (Date.now() - toastShownAt < 1900) return;
             check(watched.join() === "ok", "a rejected action that never became busy does not claim a later operation");
-            finish(); break;
-        }
-    }
-    property int galleryInsertion: 0
-    function galleryInsertionProbe(): void {
-        const store = window.galleryStore;
-        const pane = findChild(window.contentItem, "demoPlaylistPane");
-        switch (stage) {
-        case 0:
-            if (galleryInsertion === 4) {
-                window.selectedTab = 1;
-                store.send("playlistSelect", 1);
-            }
-            stage = 1; break;
-        case 1:
-            insertionCard = galleryInsertion < 4 ? findChild(window.contentItem, "galleryQueueSource" + Math.floor(galleryInsertion / 2)) : pane.tracksList.itemAtIndex(2);
-            if (!insertionCard) return;
-            if (galleryInsertion < 4) {
-                const scroll = findChild(window.contentItem, "galleryScroll");
-                scroll.contentItem.contentY += insertionCard.mapToItem(scroll, 0, 0).y - 150;
-            }
-            insertionCard.forceActiveFocus();
-            input.keyClick(galleryInsertion % 2 ? Qt.Key_F10 : Qt.Key_Menu, galleryInsertion % 2 ? Qt.ShiftModifier : Qt.NoModifier, 0);
-            stage = 2; break;
-        case 2: {
-            const menu = findChild(insertionCard, galleryInsertion < 4 ? "songQueueMenu" : "playlistItemMenu");
-            if (!menu.opened) return;
-            const before = store.state.queue;
-            const selected = store.state.selected;
-            const playlistSelected = store.state.playlists.selected_item_id;
-            const command = findChild(insertionCard, galleryInsertion % 2 ? "insertQueueTrackNext" : "appendQueueTrack");
-            command.forceActiveFocus();
-            input.keyClick(Qt.Key_Return, Qt.NoModifier, 0);
-            check(store.state.queue.entries.length === before.entries.length + 1, "gallery source uses structured insertion");
-            check(store.state.queue.mode === before.mode && store.state.queue.current_entry_id === before.current_entry_id && store.state.queue.playback_token === before.playback_token, "gallery insertion preserves transport");
-            check(store.state.selected === selected && store.state.playlists.selected_item_id === playlistSelected, "gallery insertion preserves selection");
-            if (galleryInsertion >= 4) {
-                const row = store.state.queue.entries.find(row => Number(row.id) > 9);
-                check(row && row.playlist_item_id === 3 && row.availability === "unavailable", "gallery unavailable item identity survives");
-            }
-            stage = 3; break;
-        }
-        case 3:
-            if (!insertionCard.activeFocus) return;
-            galleryInsertion++;
-            if (galleryInsertion < 6) { stage = 0; break; }
-            const menu = findChild(insertionCard, "playlistItemMenu");
-            insertionCard.canInsert = false;
-            menu.openAt(Qt.point(0, insertionCard.height));
-            stage = 4; break;
-        case 4: {
-            const menu = findChild(insertionCard, "playlistItemMenu");
-            if (!menu.opened) return;
-            check(!findChild(insertionCard, "appendQueueTrack").enabled && !findChild(insertionCard, "insertQueueTrackNext").enabled, "disconnected/busy gate disables both commands");
-            insertionCard.canInsert = true;
-            insertionCard.busy = true;
-            check(!findChild(insertionCard, "appendQueueTrack").enabled && !findChild(insertionCard, "insertQueueTrackNext").enabled, "playlist busy gates both row insertions");
-            insertionCard.busy = false;
-            check(findChild(insertionCard, "appendQueueTrack").enabled && findChild(insertionCard, "insertQueueTrackNext").enabled, "idle row insertions recover");
-            input.keyClick(Qt.Key_Escape, Qt.NoModifier, 0);
-            stage = 5; break;
-        }
-        case 5:
-            if (!insertionCard.activeFocus) return;
             finish(); break;
         }
     }
@@ -2835,7 +2327,7 @@ QtObject {
         const list = findChild(window.contentItem, "songList");
         switch (stage) {
         case 0:
-            check(menu.currentIndex === 0 && menu.entries.length === 3, "default title sort and three modes");
+            check(menu.currentIndex === 0 && menu.entries.length === 4, "default title sort and four modes");
             bridge.library.selectTrack(42);
             stage = 1;
             break;
@@ -2871,13 +2363,15 @@ QtObject {
             break;
         case 4:
             if (!menu.popup.opened) return;
-            input.keyClick(Qt.Key_End, Qt.NoModifier, 0);
+            input.keyClick(Qt.Key_Down, Qt.NoModifier, 0);
             input.keyClick(Qt.Key_Space, Qt.NoModifier, 0);
             stage = 5;
             break;
         case 5:
             if (bridge.library.trackSortIndex !== 2 || menu.popup.visible || !sortedRowsMatch([7, 42, 103])) return;
             check(menu.activeFocus, "recent selection restores trigger focus");
+            check(menu.displayText === "Recently played" && !menu.contentItem.truncated,
+                "recently played label is visible in the menu");
             menu.popup.open();
             stage = 6;
             break;
@@ -2894,11 +2388,24 @@ QtObject {
             break;
         case 8:
             if (!menu.popup.opened) return;
-            input.keyClick(Qt.Key_Home, Qt.NoModifier, 0);
-            input.keyClick(Qt.Key_Return, Qt.NoModifier, 0);
+            input.keyClick(Qt.Key_End, Qt.NoModifier, 0);
+            input.keyClick(Qt.Key_Space, Qt.NoModifier, 0);
             stage = 9;
             break;
         case 9:
+            if (bridge.library.trackSortIndex !== 3 || menu.popup.visible || !sortedRowsMatch([103, 42, 7])) return;
+            check(menu.displayText === "Recently listened" && !menu.contentItem.truncated,
+                "recently listened label is visible in the menu");
+            menu.popup.open();
+            stage = 10;
+            break;
+        case 10:
+            if (!menu.popup.opened) return;
+            input.keyClick(Qt.Key_Home, Qt.NoModifier, 0);
+            input.keyClick(Qt.Key_Return, Qt.NoModifier, 0);
+            stage = 11;
+            break;
+        case 11:
             if (bridge.library.trackSortIndex !== 0 || menu.popup.visible || !sortedRowsMatch([103, 42, 7])) return;
             finish();
             break;
@@ -3527,17 +3034,14 @@ QtObject {
         if (testCase === "controls-popups") { menuModalProbe(); return; }
         if (testCase === "controls-mods") { modsProbe(); return; }
         if (testCase === "controls-progress") { progressProbe(); return; }
-        if (testCase === "gallery-mods") { galleryModsProbe(); return; }
         if (testCase === "mods") { modsLiveProbe(); return; }
         if (testCase === "controls-window") { windowProbe(); return; }
         if (testCase === "controls-panels") { panelProbe(); return; }
-        if (testCase === "gallery-insert") { galleryInsertionProbe(); return; }
-        if (testCase === "gallery-queue") { galleryQueueProbe(); return; }
-        if (gallery) { galleryModalProbe(); return; }
         if (testCase.startsWith("discord-")) { discordPreferenceProbe(); return; }
         if (testCase.startsWith("names-")) { trackNamePreferencesProbe(); return; }
         if (testCase === "folders") { folderProbe(); return; }
         if (testCase === "search") { searchProbe(); return; }
+        if (testCase === "search-real") { realSearchProbe(); return; }
         if (testCase === "settings-search") { settingsSearchProbe(); return; }
         if (testCase === "playback") { playbackProbe(); return; }
         if (testCase === "queue") { queueProbe(); return; }
@@ -3695,8 +3199,5 @@ QtObject {
         repeat: false
         running: !probe.passed
         onTriggered: { probe.step(); if (!probe.passed) restart(); }
-    }
-    Component.onCompleted: {
-        if (gallery && !testCase.startsWith("controls") && testCase !== "gallery-queue" && testCase !== "gallery-insert" && testCase !== "gallery-mods") galleryProbe();
     }
 }

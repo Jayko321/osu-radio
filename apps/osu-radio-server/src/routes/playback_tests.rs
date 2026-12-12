@@ -1,31 +1,14 @@
 use super::*;
 #[cfg(feature = "docs")]
 use crate::test_support::empty_state;
-use crate::test_support::{beatmap_set, state_with};
-use axum::http::{Request, StatusCode};
+use crate::test_support::{
+    audio_ids, beatmap_set, json_request as request, next_ndjson_frame as assignment_frame,
+    state_with,
+};
+use axum::http::StatusCode;
 use http_body_util::BodyExt;
 use radio_services::model::SourceType;
 use serde_json::{Value, json};
-use tower::ServiceExt;
-
-async fn request(state: &AppState, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
-    let response = crate::routes::router(state.clone())
-        .oneshot(
-            Request::builder()
-                .method(method)
-                .uri(path)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(serde_json::to_vec(&body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
-    (status, serde_json::from_slice(&body).unwrap_or(Value::Null))
-}
 
 async fn command_request(state: &AppState, command: Value) -> Value {
     let (status, response) = request(state, "POST", "/api/playback/commands", command).await;
@@ -236,23 +219,17 @@ async fn device_pause_token_protects_a_newer_launch_and_allows_duplicate_deliver
     assert_eq!(command_request(&state, pause).await, playing);
 }
 
-async fn assignment_frame(body: &mut Body) -> Value {
-    let frame = tokio::time::timeout(Duration::from_secs(2), body.frame())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let bytes = frame.into_data().unwrap();
-    assert!(bytes.ends_with(b"\n"));
-    serde_json::from_slice(&bytes).unwrap()
-}
-
 #[tokio::test]
 async fn started_publishes_date_without_relaunching_and_updates_library_and_playlist() {
-    let state = state_with(&[beatmap_set(1, "/history.mp3")]).await;
+    let mut set = beatmap_set(1, "/history.mp3");
+    set.beatmaps[0].osu_last_played_at_ms = Some(100);
+    set.beatmaps[1].osu_last_played_at_ms = Some(200);
+    let state = state_with(&[set]).await;
     let (_, tracks) = request(&state, "GET", "/api/tracks", Value::Null).await;
     let audio = tracks[0]["audio_source_id"].as_i64().unwrap();
     assert_eq!(tracks[0]["last_played_at_ms"], Value::Null);
+    assert_eq!(tracks[0]["difficulties"][0]["osu_last_played_at_ms"], 100);
+    assert_eq!(tracks[0]["difficulties"][1]["osu_last_played_at_ms"], 200);
     let beatmap = tracks[0]["difficulties"][0]["beatmap_id"].as_i64().unwrap();
     let (_, playlist) = request(&state, "POST", "/api/playlists", json!({"name":"Listened"})).await;
     let playlist_id = playlist["id"].as_i64().unwrap();
@@ -286,8 +263,10 @@ async fn started_publishes_date_without_relaunching_and_updates_library_and_play
     let (_, tracks) = request(&state, "GET", "/api/tracks?q=song", Value::Null).await;
     assert_eq!(tracks[0]["audio_source_id"], audio);
     assert_eq!(&tracks[0]["last_played_at_ms"], date);
+    assert_eq!(tracks[0]["difficulties"][0]["osu_last_played_at_ms"], 100);
     let (_, playlist) = request(&state, "GET", &path, Value::Null).await;
     assert_eq!(&playlist["items"][0]["last_played_at_ms"], date);
+    assert_eq!(playlist["items"][0]["osu_last_played_at_ms"], 100);
     let stopped = command_request(&state, json!({"command":"stop"})).await;
     assert_eq!(
         command_request(
@@ -310,13 +289,7 @@ async fn started_publishes_date_without_relaunching_and_updates_library_and_play
 #[tokio::test]
 async fn events_synchronize_committed_changes_ignore_stale_notifications_and_drop_subscribers() {
     let state = state_with(&[beatmap_set(1, "/missing.mp3")]).await;
-    let id = state
-        .services()
-        .beatmap_sets()
-        .search_tracks("")
-        .await
-        .unwrap()[0]
-        .audio_source_id;
+    let id = audio_ids(&state).await[0];
     let response = events(State(state.clone())).await.unwrap();
     assert_eq!(
         response.headers()[header::CONTENT_TYPE],
@@ -326,16 +299,16 @@ async fn events_synchronize_committed_changes_ignore_stale_notifications_and_dro
     assert_eq!(state.playback_subscriber_count(), 1);
     let Json(appended) = append_items(
         State(state.clone()),
-        Json(AppendRequest {
+        Json(QueueAppendRequest {
             items: vec![
-                QueueItem::Audio {
+                QueueItemRef::Audio {
                     audio_source_id: id,
                 },
-                QueueItem::Audio {
+                QueueItemRef::Audio {
                     audio_source_id: id,
                 },
             ],
-            placement: Placement::End,
+            placement: QueuePlacement::End,
         }),
     )
     .await
@@ -349,7 +322,7 @@ async fn events_synchronize_committed_changes_ignore_stale_notifications_and_dro
     let update = assignment_frame(&mut body).await;
     assert_eq!(update["revision"], appended.revision);
     assert_eq!(update["playback_token"], appended.playback_token);
-    let Json(next) = command(State(state.clone()), Json(CommandRequest::Next))
+    let Json(next) = command(State(state.clone()), Json(PlaybackCommand::Next))
         .await
         .unwrap();
     let update = assignment_frame(&mut body).await;
@@ -368,13 +341,7 @@ async fn events_synchronize_committed_changes_ignore_stale_notifications_and_dro
 #[tokio::test]
 async fn event_heartbeat_detects_a_committed_write_without_notification() {
     let state = state_with(&[beatmap_set(1, "/missing.mp3")]).await;
-    let id = state
-        .services()
-        .beatmap_sets()
-        .search_tracks("")
-        .await
-        .unwrap()[0]
-        .audio_source_id;
+    let id = audio_ids(&state).await[0];
     let mut body = events(State(state.clone())).await.unwrap().into_body();
     assignment_frame(&mut body).await;
     // Simulates an independent Services writer or cancellation after commit.
@@ -403,13 +370,7 @@ async fn event_heartbeat_detects_a_committed_write_without_notification() {
 #[tokio::test]
 async fn mode_commands_update_every_response_and_reject_invalid_input_without_changes() {
     let state = state_with(&[beatmap_set(1, "/modes.mp3")]).await;
-    let id = state
-        .services()
-        .beatmap_sets()
-        .search_tracks("")
-        .await
-        .unwrap()[0]
-        .audio_source_id;
+    let id = audio_ids(&state).await[0];
     let mut body = events(State(state.clone())).await.unwrap().into_body();
     let initial = assignment_frame(&mut body).await;
     assert_eq!(
@@ -502,22 +463,7 @@ async fn queue_modes_survive_application_restart_on_the_same_database() {
 #[cfg(feature = "docs")]
 #[tokio::test]
 async fn playback_routes_and_tagged_commands_are_documented() {
-    let response = crate::routes::router(empty_state().await)
-        .oneshot(Request::get("/docs").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
-    let html = std::str::from_utf8(&bytes).unwrap();
-    let spec = html
-        .split_once("type=\"application/json\">")
-        .unwrap()
-        .1
-        .split_once("</script>")
-        .unwrap()
-        .0;
-    let document: Value = serde_json::from_str(spec).unwrap();
+    let document = crate::test_support::openapi_document(empty_state().await).await;
     for (path, method) in [
         ("/api/queue", "get"),
         ("/api/queue", "delete"),

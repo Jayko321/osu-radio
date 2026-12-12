@@ -8,10 +8,10 @@ For a GUI task, use the [osu-radio-gui procedure](../../.agents/skills/osu-radio
 
 | Concern | Current owner | Where a change belongs |
 | --- | --- | --- |
-| HTTP transport, independent wire DTOs, errors | [client `api.rs`](../../crates/osu-radio-client/src/api.rs), [client `models.rs`](../../crates/osu-radio-client/src/models.rs) | Reusable frontend/backend communication stays in `osu-radio-client`. DTO details are deliberately excluded from this guide. |
+| HTTP transport, shared wire DTOs, errors | [client `api.rs`](../../crates/osu-radio-client/src/api.rs), [`radio-protocol`](../../crates/radio-protocol/src/lib.rs) (re-exported in [`models.rs`](../../crates/osu-radio-client/src/models.rs)) | Reusable frontend/backend communication stays in `osu-radio-client`; shared wire DTOs live in `radio-protocol`. |
 | Session and child lifecycle | [client `session.rs`](../../crates/osu-radio-client/src/session.rs), [client `server.rs`](../../crates/osu-radio-client/src/server.rs) | Change supervision here, coordinating readiness output with the server. |
-| Application coordination | [client controller](../../crates/osu-radio-client/src/controller.rs) | One event loop, session, background work and shutdown; coordinate the five client VMs. |
-| Toolkit-free state and rules | [client exports](../../crates/osu-radio-client/src/lib.rs) | Library, playlists, settings, player and queue each own their state and handlers. |
+| Application orchestration | [client controller](../../crates/osu-radio-client/src/controller.rs) and `controller/{library,playback,playlists,queue,settings,folders,media,system_media}.rs` | One event loop, session, background work, shutdown and direct modular orchestration over `TrackCache` and view models. |
+| Toolkit-free state and rules | [client view models](../../crates/osu-radio-client/src/view_models/mod.rs), [`TrackCache`](../../crates/osu-radio-client/src/view_models/track_cache.rs) | Canonical per-audio-source track store plus `LibraryViewModel`, `PlaylistsViewModel`, `SettingsViewModel`, `FolderSelectionViewModel`, `PlayerViewModel` and `QueueViewModel`. |
 | Qt projection and dispatch | [AppBridge](../../apps/osu-radio-qt/src/app_bridge.rs) | QObject lifecycle and delivery to persistent domain adapters on the Qt thread. |
 | Panels and controls | [QML](../../apps/osu-radio-qt/qml) | Window composition, local searches, focus, popups and presentation. |
 | Artwork | [provider/cache](../../apps/osu-radio-qt/src/artwork.h) | Decode images and retain bounded URLs/QImages in Qt. |
@@ -29,27 +29,26 @@ The [HTTP boundary contracts](../../crates/osu-radio-client/src/api/contract_tes
 assert every public operation's method, path/query and request payload, preserve
 HTTP/decode/stream/transport/file error distinctions, and check cover/NDJSON/audio
 size boundaries with local socket fixtures. They use private files and synthetic
-responses; physical output and native Windows remain separate. Executed results
-and unforced failure limits are in the [coverage worklist](test-coverage.md#client-http-boundaries-and-lifecycle-2026-10-15).
+responses; physical output and native Windows remain separate.
 
 `Loading<T>` represents `Idle`, `Pending`, `Ready(T)`, and `Failed(String)` and offers `is_pending`, `value`, `error`, and `from_result`. `describe` walks an error's source chain into a single display message, suppressing cause text already present. These helpers are available to frontends; the current GUI uses a status signal rather than `Loading<T>` for connection status. Unit tests are colocated in [client `lib.rs`](../../crates/osu-radio-client/src/lib.rs).
 
 Songs loads `/api/tracks?q=…` through `ApiClient::search_tracks` and the shared
-`AppController`. The server groups globally by audio ID, preserving legacy
-set/audio order; `Track::from(LibraryTrack)` formats the ready rows.
-`library_tracks` remains available for legacy endpoint equivalence checks.
+`AppController`. The server groups globally by audio ID, preserving library
+set/audio order; `Track::from(LibraryTrack)` formats the ready rows into the
+canonical [`TrackCache`](../../crates/osu-radio-client/src/view_models/track_cache.rs).
 The lowest beatmap ID supplies representative metadata. `Track` retains the raw ordinary
 and Unicode title/artist variants and a separate subtitle suffix. Independent
 `TrackNamePreferences` choose ordinary text by default or Unicode when enabled;
 blank/missing preferred text falls back to the other variant, then the existing
-unknown labels. `SetTrackNamePreferences` immediately reformats library, search,
+unknown labels. `SetTrackNamePreferences` updates `TrackCache` and immediately reformats library, search,
 playlist (including unavailable), current-player and pending-queue rows. It uses
 `LibraryTracksReordered` / `PlaylistTracksReordered` and preserves selection, artwork, duration, media generation and
 playback; incoming responses use the current pair. During playlist detail loading,
 `TrackSelected` updates the retained caption while selection stays unavailable.
 Display sorting follows the new captions; queue order and saved playlist order stay
 unchanged. Server search continues matching both ordinary and Unicode metadata.
-Checks live in [preferences tests](../../crates/osu-radio-client/src/view_models/preferences/tests.rs),
+Checks live in [sorting/preference tests](../../crates/osu-radio-client/src/view_models/sorting/tests.rs),
 [playlist tests](../../crates/osu-radio-client/src/view_models/playlists/tests.rs) and
 [queue tests](../../crates/osu-radio-client/src/view_models/queue/tests.rs). The first associated beatmap with a stored
 cover reference supplies the cover ID. For sets with multiple distinct audio rows, unique
@@ -58,15 +57,22 @@ not add difficulty notation. `Track` retains every related difficulty (IDs, null
 multiplicity), plus title, artist, subtitle and optional `Duration`, with no toolkit assets. Unknown duration is `--:--`. Selection survives a
 refresh by audio ID, falling back to the first remaining row. Tests live in
 [track.rs](../../crates/osu-radio-client/src/view_models/track.rs).
+The opt-in `real_backend_songs_search_preserves_sort_and_selection` probe in
+[launch_smoke.rs](../../apps/osu-radio-qt/tests/launch_smoke.rs) exercises a quoted
+field query and clear through offscreen Qt, a real server and a disposable SQLite
+library; it checks retained artist sorting, selected audio, all displayed related
+difficulties and absence of playback. Native input and Windows remain separate.
 
-The [per-file coverage worklist](test-coverage.md#client-dtos-and-presentation-state-2026-10-15)
-records executed DTO volume/null/default/token checks and library/queue request
-cancellation, stale-result and selection assertions. The full client suites run
-with `mock` off/on; the separate embedded-server test uses a private SQLite and
-checks folder persistence through restart. These checks do not establish physical
-audio or native Windows behavior.
+The [DTO tests](../../crates/osu-radio-client/src/models.rs) and
+[controller tests](../../crates/osu-radio-client/src/controller.rs) cover volume,
+null/default/token handling, request cancellation, stale results and selection.
+The separate [embedded-server test](../../crates/osu-radio-client/tests/embedded_server.rs)
+uses private SQLite and checks folder persistence through restart. These checks do
+not establish physical audio or native Windows behavior.
 
-The [player/settings/playlist owner checks](test-coverage.md#client-player-settings-and-playlist-owners-2026-10-15)
+The [controller](../../crates/osu-radio-client/src/controller/view_model_tests.rs),
+[folder](../../crates/osu-radio-client/src/view_models/folders_tests.rs) and
+[playlist](../../crates/osu-radio-client/src/view_models/playlists/tests.rs) tests
 exercise token/item-bound seek effects, local presentation while disconnected,
 folder alias preview cancellation and chooser epochs, and retained offline
 playlist drafts/list/mutation state. These reusable VM tests use synthetic state
@@ -77,8 +83,12 @@ and fake workers/sessions; live Qt interactions and physical sound are separate.
 The shared [sorting keys](../../crates/osu-radio-client/src/view_models/sorting.rs)
 defaults to `TrackSort::TitleAsc`; `SetTrackSort` changes
 the mode for the current session, including search results, refreshes and open
-playlists. `ArtistAsc` compares artist then title; `RecentlyPlayed` compares
-`last_played_at_ms` descending with unheard rows last, then title and artist.
+playlists. `ArtistAsc` compares artist then title; `RecentlyPlayed` (shown as
+“Recently played”) compares imported osu! play dates descending, with
+unknown dates last, then title and artist. A library track uses the latest date
+among its difficulties; a playlist row uses its own difficulty's date.
+`RecentlyListened` (shown as “Recently listened”) compares osu!radio listening
+dates descending, with unknown dates last and the same text and ID tie-breakers.
 Alphabetical keys use the displayed fallback strings and Unicode `to_lowercase()`,
 with audio IDs (library) or item IDs (playlist) as the final tie-breaker.
 This is deterministic string ordering, without locale collation.
@@ -92,8 +102,12 @@ typed library adapter.
 Only a successful engine start sends the token-bound `started` callback through
 the existing retry lane. Loading, decoding or device failure records no listening
 date; pause/resume of an already started launch records no new date. Updated
-assignment dates are merged into every known row sharing that audio ID and
-immediately reorder recent results. Late list responses retain newer known dates.
+assignment dates are merged into every known row sharing that audio ID and reorder
+the Recently listened view. Late list
+responses retain newer known dates. These osu!radio dates do not affect the osu!
+sort. Dates from the game are snapshots: to update existing sources, use “Refresh
+import” for the source in the folder selection dialog and Apply; the ordinary
+library refresh reloads saved data without rereading osu!.
 The [database history contract](database.md#listening-history) defines retention
 across removal, reimport and restart.
 
@@ -131,7 +145,8 @@ starts a new launch even for an identical audio ID.
 
 The T06 transport now exposes the full queue through `QueueState.entries`, with
 `current_entry_id`, `history_len`, persisted `waiting_for_check`, mode and counters.
-Client [DTOs](../../crates/osu-radio-client/src/models.rs) use an independent
+Shared [`radio-protocol`](../../crates/radio-protocol/src/playback.rs) wire DTOs
+(re-exported by [`models.rs`](../../crates/osu-radio-client/src/models.rs)) use
 `QueueEntryId` with positive i64 validation and decimal-string serde, including the
 maximum BIGINT. Qt/QML bindings carry that string without converting through JavaScript Number. `PlaybackAssignment` receives nullable entry ID and
 availability plus waiting in both REST and NDJSON.
@@ -171,8 +186,8 @@ media demand with 5000 past rows. The Qt [fixture](../../apps/osu-radio-qt/tests
 uses the T06 wire shape; fixture/probe evidence is separate from physical sound.
 
 A dedicated client worker owns the engine and opens the device only when an
-assignment starts playing. Restored paused queues, normal startup and offline
-galleries require no audio device. [`ApiClient`](../../crates/osu-radio-client/src/api.rs)
+assignment starts playing. Restored paused queues and normal startup
+require no audio device. [`ApiClient`](../../crates/osu-radio-client/src/api.rs)
 downloads audio by ID into a temporary file in chunks, with a 256 MiB limit and
 30-second timeout. The worker retains the current file and one pending download;
 changing the entry ID or token cancels and invalidates old downloads. A cached identical ID
@@ -240,7 +255,7 @@ gradients. The connection banner in `Main.qml` is an overlay under the title bar
 shifts the layout): while `bridge.connected` is false it slides in with the status text, a spinner
 during `connecting` and a Retry button otherwise.
 
-The scene (`Main.qml`, and `Gallery.qml` with the mock store) owns one
+The scene (`Main.qml`) owns one
 [`ConfirmDialog`](../../apps/osu-radio-qt/qml/components/ConfirmDialog.qml) and one
 [`Toast`](../../apps/osu-radio-qt/qml/components/Toast.qml); panels only emit signals or call
 `shell.confirm(...)`, `shell.expectQueueToast(text)` and `shell.deletePlaylist(id)`. Clear all and
@@ -253,7 +268,7 @@ cleared”, “Queue cleared”, “Playlist deleted”) are inferred in QML by
 `playlistBusy` must rise, then fall without an error message (a deferred check, because busy and
 message are separate notifications). An action rejected before it became busy, or issued while another
 was already busy, shows no toast; errors never toast. Playlist delete succeeds when the id has left
-`playlists`. The mock store applies actions synchronously, so the gallery reads the result at once.
+`playlists`.
 
 The queue adapter exposes `tracks`, `startIndex`, `queueLoading`, `queueBusy`, `queueMessage`,
 `setQueueVisible(bool)`, `playEntry(QString)`, `removeEntry(QString)`,
@@ -276,9 +291,7 @@ updates order, and cancellation or rejection keeps the confirmed list. Arrow
 navigation changes focus; Enter/Space plays and Delete removes. Child actions do
 not activate the card. QML sends only viewport entry IDs on scroll/model/delegate
 changes; closing sends an empty demand snapshot. Duplicate audio shares the
-existing bounded media scheduler/cache. The gallery connects the same panel and
-model to MockQueue through MockBridge/Store, with an explicit error example,
-without a session, database, file checking or audio device.
+existing bounded media scheduler/cache.
 
 The controller loads `/api/queue` only while open, refreshes on committed revisions
 and rejects stale replies. Queue media remains independent of Songs search.
@@ -298,7 +311,7 @@ files, then ends the backend session.
 Coverage lives in [worker tests](../../crates/osu-radio-client/src/playback.rs),
 [queue VM tests](../../crates/osu-radio-client/src/view_models/queue/tests.rs),
 [stream tests](../../crates/osu-radio-client/src/api/playback_tests.rs), and the
-[Qt probe](../../apps/osu-radio-qt/tests/AdapterProbe.qml). Galleries remain offline.
+[Qt probe](../../apps/osu-radio-qt/tests/AdapterProbe.qml).
 Output-device selection remains deferred; shuffle and repeat are described in
 [their section](#shuffle-repeat-and-previous).
 Physical output, desktop slider interaction and Windows require separate manual
@@ -322,7 +335,7 @@ assignment nothing is queued, and offline `queue_playback` reports the error.
 and an assignment exists). The server owns reordering and repeat transitions; the
 client only displays the answer.
 
-One rule, `PlayerViewModel::previous`, serves the button and the system Previous: if
+One rule, `Controller::previous` ([`controller/playback.rs`](../../crates/osu-radio-client/src/controller/playback.rs)), serves the button and the system Previous: if
 the current launch is sounding in the worker and the shown position (speed-scaled, as
 in the panel) is strictly over 3 s, it seeks to 0 with the current token and sends no
 server command (pause is kept, no `Started`); otherwise it sends Previous. Server
@@ -338,11 +351,8 @@ Qt: the player panel's `shuffleButton` and `repeatButton` use the shared
 [`RepeatModeButton`](../../apps/osu-radio-qt/qml/components/RepeatModeButton.qml)
 (icons `shuffle`, `repeat-2` for Off/All, Lucide `repeat-1` for One; accent when on;
 names "Shuffle: off/on", "Repeat: off/all/one"), enabled while `connected &&
-canChangeModes`. The offline gallery shows the same components against the mock
-(`mock::Action::ToggleShuffle/CycleRepeat`); the mock stores the modes but does not
-reorder entries. Checks: Player VM tests in `controller/system_media/tests.rs`,
-`view_model_tests.rs`, `models.rs` and `mock/queue.rs`; Qt adapter probes `playback`
-and `gallery-queue` in [AdapterProbe.qml](../../apps/osu-radio-qt/tests/AdapterProbe.qml).
+canChangeModes`. Checks: Player VM tests in `controller/system_media/tests.rs`,
+`view_model_tests.rs` and `models.rs`; Qt adapter probe `playback` in [AdapterProbe.qml](../../apps/osu-radio-qt/tests/AdapterProbe.qml).
 
 ## Discord Rich Presence
 
@@ -352,7 +362,6 @@ uses `discord-rich-presence` 1.1.0 and public Application ID
 Presence**, searchable by section/name, default off. Its existing native
 `QSettings` store persists `integrations/discord_rich_presence`; read failures
 leave RPC off, write failures keep the session choice with an inline message.
-The offline component gallery does not read/write settings or start RPC.
 All local preferences load together so a malformed settings file resets both
 Unicode choices and RPC safely; each toggle still writes only its own key.
 Other desktop adapters can send `AppCommand::SetDiscordRichPresence(bool)`;
@@ -488,8 +497,7 @@ audio device (a worker created later is told first). It survives track and queue
 changes; the popup's mute button (left of the slider), key **M**, and a volume change
 (`SetVolume`, or `SetTrackVolume` with a value: slider or wheel) end it. While muted the
 button shows `volume-x` and the popup reads 0% with the slider keeping the saved
-value. MPRIS/SMTC and Discord do not see mute. The offline gallery has no player
-surface, so the mock has no mute.
+value. MPRIS/SMTC and Discord do not see mute.
 
 Global keys live in [Main.qml](../../apps/osu-radio-qt/qml/Main.qml). Space (play/pause
 under the `playPauseButton` conditions), M (mute) and ←/→ (seek 5 s, only with `canSeek`) are
@@ -531,14 +539,13 @@ assignment DTOs carry nullable `mods` — the stored individual profile, never t
 global set. Absence means 1× in individual mode; the global set is not inherited.
 
 **Client state.** The [mods module](../../crates/osu-radio-client/src/view_models/mods.rs)
-extends `SettingsViewModel` (no sixth owner). `Editor` holds the D/E rules (D: DT →
+extends `SettingsViewModel`. `Editor` holds the D/E rules (D: DT →
 NC → none, new DT 150% without pitch; E: HT 75% toggle; DT ↔ NC keeps speed),
 bounds, local overrides and an `epoch`/`ModsEditTarget` that rejects late edits for
-a previous target. `ModsWork` is a save lane separate from volume: 200 ms
+a previous target. `ModsWork` uses a `SaveQueue` lane separate from volume: 200 ms
 coalescing per target, Retry, acknowledgements that never overwrite a newer local
 value and a bounded flush on shutdown. Commands are `AppCommand::Mods(ModsAction)`,
-state arrives as `AppUpdate::AudioMods(AudioModsState)`. The offline
-[mock](../../crates/osu-radio-client/src/mock/mods.rs) reuses `Editor`.
+state arrives as `AppUpdate::AudioMods(AudioModsState)`.
 
 **Playback gate and assignment.** One gate, `SettingsViewModel::playback_ready()`,
 requires both volume and mods loads; a failed mods load keeps it closed until Retry.
@@ -573,7 +580,6 @@ F1 is a `Shortcut` in [Main.qml](../../apps/osu-radio-qt/qml/Main.qml), D/E work
 inside the open popup, mouse and keys emit the same intents. `beginModsEdit` captures
 the target in Rust and selection/mode changes close the popup. Settings has an
 independent **Individual track mods** switch (searchable) with status and Retry.
-The gallery uses the shared mock and stays offline.
 
 **Integrations.** MPRIS/SMTC receive source coordinates plus the worker's applied
 speed as `rate` (MPRIS `Rate`, 0.5–2); only a confirmed matching worker reports a
@@ -586,7 +592,7 @@ is not provided.
 and results): player signal/frequency/duration, EOF and live-edit tests;
 [client mods tests](../../crates/osu-radio-client/src/view_models/mods/tests.rs),
 [controller HTTP test](../../crates/osu-radio-client/src/controller/mods_tests.rs),
-worker gate/parameter tests in `playback.rs`; Qt popup, progress, gallery and live
+worker gate/parameter tests in `playback.rs`; Qt popup, progress and live
 probes in [AdapterProbe.qml](../../apps/osu-radio-qt/tests/AdapterProbe.qml). The
 opt-in [real-backend probe](../../crates/osu-radio-client/src/playback/tests/real_backend.rs)
 `real_server_mods_follow_each_launch_across_restart_reimport_and_live_edits` drives a
@@ -616,8 +622,8 @@ for this session; the back arrow returns to the list. Settings is the third
 navigation tab after Songs and Playlists.
 The player stays on the right with the existing window and sidebar dimensions.
 
-[`PlaylistPane.qml`](../../apps/osu-radio-qt/qml/components/PlaylistPane.qml) shares
-its list, editor and track cards with the offline gallery. List cards show square
+[`PlaylistPane.qml`](../../apps/osu-radio-qt/qml/components/PlaylistPane.qml) renders
+the playlist list, inline editor and track cards. List cards show square
 artwork, names and counts including unavailable entries. Their rounded dark menu
 contains **Add to queue**, **Edit**, **Delete**, in that order, with trailing SVG
 icons and red Delete text. Add to queue calls `append_playlist_to_queue`
@@ -628,11 +634,6 @@ An open playlist shows a header under the back/title row: 72×72 cover, track co
 **Add to queue** (same gating as the card menu) and accent **Play**
 (`playRequested(id)` → `playPlaylistFrom`; enabled when connected, idle and non-empty).
 Unavailable entries are skipped by the backend; a wholly unavailable playlist stays stopped.
-The [offline queue mock](../../crates/osu-radio-client/src/mock/queue.rs) provides
-history, distinct entry IDs, duplicates, checking/unavailable rows, all QueueAction
-mutations, whole-playlist append, and memory-only check completion. Invalid actions
-preserve confirmed data and expose an operation error. The gallery snapshot exposes
-queue state without opening a Session, checking files or creating an audio device.
 `+` opens the inline new-playlist card; the detail pencil
 opens the same name/cover editor. Success closes it; failure retains the draft.
 [`PlaylistEditor.qml`](../../apps/osu-radio-qt/qml/components/PlaylistEditor.qml)
@@ -679,7 +680,7 @@ acceptance checks. Manual cropping and playlist track reordering remain deferred
 ### Track insertion menus
 
 [`TrackQueueMenu.qml`](../../apps/osu-radio-qt/qml/components/TrackQueueMenu.qml)
-is shared by Songs (library/search), playlist track cards and offline gallery examples.
+is shared by Songs (library/search) and playlist track cards.
 Right click, Menu and Shift+F10 open it relative to the source row; Escape or
 activation returns focus to that row. “Add to end” and “Play next” change only
 insertion placement, without selecting the row, starting audio or resuming a pause.
@@ -703,8 +704,7 @@ unavailable entries. Both use `QueueAction::Insert` in the existing client lane.
 Disconnected, `queueBusy` or `playlistBusy` disables insertion; whole-playlist
 append also observes queue busy and still calls the server without fetching items.
 `queueMessage` exposes operation errors; confirmed rows update only from server
-snapshots. Store JSON-encodes structured insertion payloads, and MockBridge
-validates placement, item type and positive i32 IDs before its memory-only action.
+snapshots.
 
 [T09](../impl/queue-rework/T09.md) records the Qt keyboard/pointer/HTTP probes,
 client fake-engine tests and limits. These checks do not establish native desktop
@@ -717,7 +717,7 @@ input, Windows, physical audio or real-database end-to-end acceptance (T10).
 Qt reads the optional `OSU_RADIO_SERVER_URL` process environment variable in
 [AppBridge](../../apps/osu-radio-qt/src/app_bridge.rs). An empty/invalid value is
 a connection error, with no fallback to a local child. Without the variable,
-local startup is unchanged; the gallery remains offline. The remote server owns
+local startup is unchanged. The remote server owns
 its library paths and shared queue/settings/playlists. Folder discovery acts on
 the server; the native folder chooser still selects paths on the client computer,
 so its result is usable remotely only when the same path exists on the server.
@@ -746,16 +746,18 @@ two-machine LAN, physical audio and Windows acceptance remain separate.
 
 ## GUI state and event flow
 
-The [launcher](../../apps/osu-radio-qt/src/main.rs) selects live or offline gallery
-mode before constructing the runtime. Live mode retains the runtime/controller
-through awaited shutdown and child reaping. Gallery mode has no session or device.
+The [launcher](../../apps/osu-radio-qt/src/main.rs) handles `--help` and invalid
+arguments before constructing the runtime, then retains the runtime/controller
+through awaited shutdown and child reaping.
 The [runtime unit contract](../../apps/osu-radio-qt/src/runtime.rs) verifies that
 completed tracked work is pruned, the shared context is cleared during shutdown,
 retained controllers stop, pending tasks are cancelled and already-started
 blocking work completes before shutdown returns, without opening a backend/device.
 
 `AppController::spawn/send/shutdown` remains the command facade. Its one event
-loop coordinates VM inputs and asynchronous results. Library and playlist list
+loop runs direct modular `Controller` orchestration (`controller/{library,playback,playlists,queue,settings,folders,media,system_media}.rs`)
+over the canonical [`TrackCache`](../../crates/osu-radio-client/src/view_models/track_cache.rs)
+and domain view models. Library and playlist list
 updates have separate destinations; playlist rows carry their own item ID with
 track metadata. Selection remains independent of playback. Position ticks update
 the player projection without replacing track collections.
@@ -788,10 +790,10 @@ audio device.
 
 The [client benchmark fixture](../../crates/osu-radio-client/src/controller/benchmarks.rs)
 is an ordinary Unix test that drives both opt-in benchmarks in isolated child
-processes. It compares captured legacy/compact payloads for five synthetic
-queries and serves them through a private HTTP child with no database or media
+processes. It serves captured `/api/tracks` payloads for five synthetic
+queries through a private HTTP child with no database or media
 access. It asserts representative metadata, empty results, duplicate audio and
-all 120 requests across both endpoint/debounce modes. Standalone benchmark entry
+all 60 requests across both debounce modes. Standalone benchmark entry
 points remain opt-in; fixture timings are correctness checks, not performance data.
 
 ## Implemented interactions and placeholders
@@ -800,38 +802,40 @@ points remain opt-in; fixture timings are correctness checks, not performance da
 | --- | --- | --- |
 | Songs / Playlists / Settings | Independent retained lists/searches/selections; player stays visible. | Main and domain panels |
 | Track cards | Click selects; explicit Play starts. Context menus insert at end/next without selecting or starting; unavailable playlist items remain insertable/removable. | Library/Playlists/Queue VM |
-| Transport | Client chooses Play/Pause/Resume using selected/current item identity and token. | Player VM and coordinator |
+| Transport | Client chooses Play/Pause/Resume using selected/current item identity and token. | Player VM and controller |
 | Progress | Selected current launch may seek; dragging is protected from position ticks. | Player adapter/panel |
-| Settings | Local preferences work without server; audio writes retry; staged folder actions preserve partial success. | Settings VM and Qt native storage |
+| Settings | Local preferences work without server; audio writes retry; staged folder actions preserve partial success. | Settings VM, FolderSelection VM and Qt native storage |
 | Window | Native Qt move/resize/minimize/maximize/restore/close; observes actual visibility. | WindowBar |
 | Queue | Full virtualized history/current/upcoming model, entry-ID Play/remove/move and both clears; viewport media demand. | Queue VM / QueuePanel |
 
-Shuffle, repeat, hosted providers and output-device selection remain deferred.
+Hosted providers and output-device selection remain deferred.
 Offscreen probes do not establish physical audio, GPU rendering or native Windows behavior.
 
 ## Qt frontend
 
 [osu-radio-qt](../../apps/osu-radio-qt/Cargo.toml) is a Qt 6.8+ / CXX-Qt 0.10
-frontend using the shared client controller and five domain adapters. Default launch starts a live
+frontend using the shared client controller and domain adapters (`library`, `playlists`, `settings`, `player`, `queue`). Default launch starts a live
 session; build the server and provide its `.env` as described in
 [development](development.md#qt-frontend). `--help` and invalid arguments are
-handled before GUI initialization. `--component-gallery` remains standalone and
-never creates a runtime, session, audio device or database. Playback and seeking
+handled before GUI initialization. The offline gallery and `--component-gallery`
+have been removed; smoke probes (`OSU_RADIO_QT_SMOKE_TEST`, `OSU_RADIO_QT_PROBE_CASE`,
+`tests/launch_smoke.rs`) are gated behind the opt-in `smoke-probes` Cargo feature
+and excluded from default production builds. Playback and seeking
 use the shared controller; filter chips remain unavailable. Playlists use the
 shared workflow described above. Qt folder additions import their source when
 Apply succeeds.
 The engine selects Basic before loading QML, matching the explicit Basic imports
 and keeping fallback file-dialog controls independent of KDE Breeze overrides.
-The offline `native-assets` [probe](../../apps/osu-radio-qt/tests/VisualProbe.qml)
+The `native-assets` [probe](../../apps/osu-radio-qt/tests/VisualProbe.qml) (built with `--features smoke-probes`)
 loads every bundled SVG/PNG/TTF through Qt, checks image readiness/dimensions and
 the Poppins/Nunito font families. The
 [tool tests](../../apps/osu-radio-qt/tests/test_tools.py) compare its manifest with
 the asset directory so added resources require a decode assertion. This checks
 resource packaging and decoding, not desktop/GPU appearance.
 
-The offline `controls`, `controls-popups`, `controls-window` and `controls-panels`
+The `controls`, `controls-popups`, `controls-window` and `controls-panels`
 [adapter probes](../../apps/osu-radio-qt/tests/AdapterProbe.qml) instantiate the
-production components in the gallery window. They assert keyboard/pointer
+production components under `Main.qml` (built with `--features smoke-probes`). They assert keyboard/pointer
 activation, disabled input suppression, Unicode field clearing, tab/filter
 selection, menu value roles and navigation, modal dismissal rules and restored
 focus. Composed checks cover blank/preparing/busy editor gates, marker/difficulty
@@ -839,8 +843,8 @@ IDs, empty/error queue states and delegate cleanup. The folder-row width binding
 tolerates its parent disappearing during dialog teardown; the new scenario
 rejects the QML diagnostic that previously occurred after a successful close.
 A window double checks tab/queue/window calls and all resize-edge flags.
-The probes also check Theme font loading, artwork clearing, material coordinate
-updates and Store payload conversion. These are Qt software input/property
+The probes also check Theme font loading, artwork clearing and material coordinate
+updates. These are Qt software input/property
 checks; blur, masking and appearance still need desktop/GPU acceptance. Native
 [artwork checks](../../apps/osu-radio-qt/src/native_tests.h) separately assert
 cache keys/epochs and image read/format/decode/size failures without opening an
@@ -907,7 +911,7 @@ temporary `QSettings` once before connecting (`UserScope`, `NativeFormat`,
 displays the choice immediately, sends it to the shared Settings VM, and writes
 only the changed key with `sync()` and a status check. Read failures use both
 defaults; write failures retain session choices. General shows English errors.
-Reconnect retains current choices; the offline gallery does not read or save them.
+Reconnect retains current choices.
 Linux persistence, keyboard activation, rapid toggles, and read/write errors are
 covered by the isolated `XDG_CONFIG_HOME`
 [offscreen probe](../../apps/osu-radio-qt/tests/launch_smoke.rs); Windows native
@@ -938,8 +942,7 @@ are not search keys. The version binds to `Qt.application.version`:
 [`main.rs`](../../apps/osu-radio-qt/src/main.rs) sets it from `CARGO_PKG_VERSION`
 through the existing CXX-Qt `QGuiApplication::set_application_version` before
 loading QML. Both Qt and server manifests use `0.1.0-alpha.3`. No VM, protocol or
-QSettings key/location changes are involved; the gallery still uses no native
-preference storage or backend. The probe checks exact About values and the live
+QSettings key/location changes are involved. The probe checks exact About values and the live
 metadata binding. [Release T06](../impl/arch-linux-release/T06.md) additionally
 verified installed About/search/values on real KDE Wayland and the Project
 action's correct native OpenURI request. Actual browser rendering and physical
@@ -968,10 +971,10 @@ value and handle readable over artwork.
 
 [`AppModal.qml`](../../apps/osu-radio-qt/qml/components/AppModal.qml) wraps Qt's native
 modal Popup with a centered, window-constrained panel, reusable body/footer, close
-control, Tab containment, Escape/backdrop dismissal and focus restoration. Both
-application roots capture an explicit scene container that excludes the overlay.
+control, Tab containment, Escape/backdrop dismissal and focus restoration.
+`Main.qml` captures an explicit scene container that excludes the overlay.
 ShaderEffectSource/MultiEffect blur that scene while the popup is visible; capture
-and blur are disabled while closed. The gallery add-difficulties dialog uses the same modal.
+and blur are disabled while closed.
 
 [`FolderSelectionModal.qml`](../../apps/osu-radio-qt/qml/components/FolderSelectionModal.qml)
 uses a 740x620 panel constrained to the window, a scrolling list and fixed Apply
@@ -985,7 +988,8 @@ A staged add/remove/refresh also shows a status capsule beside the count (“Wil
 “Will be removed”, “Will be refreshed”, with check/minus/rotate-cw icons); the count text
 shrinks first on narrow panels. There is no help link until a real address exists.
 
-The toolkit-free [`SettingsViewModel`](../../crates/osu-radio-client/src/view_models/settings.rs)
+The toolkit-free [`FolderSelectionViewModel`](../../crates/osu-radio-client/src/view_models/folders.rs)
+(orchestrated by [`controller/folders.rs`](../../crates/osu-radio-client/src/controller/folders.rs))
 seeds registered rows on each opening, starts Full backend discovery, merges candidates
 incrementally by resolved marker and registered ID, and runs at most two preview
 requests concurrently. Native directory selection starts scoped Known discovery
@@ -1014,29 +1018,14 @@ for drag/resize/minimize/maximize/restore/close and observes actual window
 visibility. Qt 6.8 is the minimum for QML system move/resize methods.
 Inactive navigation tabs use the standard white text/icon foreground; selected
 tabs use dark text/icons on the white background. Settings retains tab index 2
-and the `settingsButton` object name; it is visible but disabled in the offline
-gallery.
-Qt mouse-wheel scrolling uses twice the platform's default line count in both
-live and gallery modes; touch/drag scrolling retains its native behavior.
+and the `settingsButton` object name.
+Qt mouse-wheel scrolling uses twice the platform's default line count; touch/drag
+scrolling retains its native behavior.
 
-The opt-in client [`mock` module](../../crates/osu-radio-client/src/mock.rs),
-[`MockBridge`](../../apps/osu-radio-qt/src/bridge.rs) and
-[`Store.qml`](../../apps/osu-radio-qt/qml/Store.qml) serve the standalone gallery.
-Its bounded JSON snapshot is not used for the production library. Shared
-[`components`](../../apps/osu-radio-qt/qml/components) preserve native control
-keyboard behavior, popup/modal focus handling and disabled demonstrations.
-The menu's configurable value role uses folder IDs in Settings and original
-indices in the gallery. Gallery playlist actions modify only in-memory mock data.
-Its folder examples exercise registered/new rows, zero and failed counts,
-Computing, staged actions and partial-success retry without filesystem or backend
-access.
-
-The [mock reducer tests](../../crates/osu-radio-client/src/mock.rs) assert staged
-folder actions, partial-success retry, browse/reset and disabled-action isolation.
-The [mock playlist tests](../../crates/osu-radio-client/src/mock/playlists.rs)
-assert editor epochs, cover size/errors/cancellation, revision-specific lookup and
-cleanup, serialized draft exclusion, sort/selection independence from saved order
-and explicit offline playback errors. They use only memory and inert cover bytes.
+Shared [`components`](../../apps/osu-radio-qt/qml/components) preserve native control
+keyboard behavior and popup/modal focus handling. `AppMenu`'s configurable value role
+uses folder IDs in Settings. The former offline Qt gallery and client `mock` feature
+have been removed.
 
 [`build.rs`](../../apps/osu-radio-qt/build.rs) embeds QML and assets, converting
 discovered paths to forward slashes for QML module entries and resource aliases
@@ -1044,7 +1033,7 @@ on Windows. Resource loading does not depend on the working directory.
 On Windows the GUI binary selects the Windows subsystem and its build script uses
 the Windows SDK resource compiler `rc.exe` to embed the packaged ICO; this path
 has not yet been built or exercised on Windows ([T08](../impl/first-release-packaging/T08.md)).
-The gallery and embedded-asset probes in
+The opt-in `--features smoke-probes` probes in
 [`launch_smoke.rs`](../../apps/osu-radio-qt/tests/launch_smoke.rs) check component
 resolution and image/font decoding, separately from native desktop interactions.
 
@@ -1063,13 +1052,12 @@ acceptance matrix in [development](development.md#qt-frontend).
 
 Live Qt automatically connects local MPRIS on Linux or SMTC on Windows after the
 main window exists. There is no toggle or backend selector. Both local-child and
-explicit remote sessions use the client's local playback state. The offline
-gallery never connects. See the approved [boundary](architecture.md#approved-system-media-boundary).
+explicit remote sessions use the client's local playback state. See the approved [boundary](architecture.md#approved-system-media-boundary).
 
 The [public client facade](../../crates/osu-radio-client/src/controller.rs) exposes
 `connect_system_media`, `publish_system_media` and awaited `disconnect_system_media`.
 Connecting starts work; only `Status::Connected` acknowledges native registration.
-The [coordinator](../../crates/osu-radio-client/src/controller/system_media.rs)
+The [system-media controller module](../../crates/osu-radio-client/src/controller/system_media.rs)
 receives ordered native events in its existing loop and publishes the latest
 `Snapshot` without waiting for native I/O. The
 [Player VM](../../crates/osu-radio-client/src/view_models/player.rs) builds metadata,
@@ -1110,10 +1098,11 @@ Callbacks enqueue events; native I/O stays outside the controller loop. SMTC pub
 `ShuffleEnabled`/`AutoRepeatMode` with every snapshot and turns
 `ShuffleEnabledChangeRequested`/`AutoRepeatModeChangeRequested` into the same events
 (the Windows code is unbuilt on Linux and unverified).
-The client maps `RepeatMode` ↔ `media_controls::Repeat` in one place (`models.rs`):
-`system_snapshot()` takes modes from the last assignment and sets `set_modes` with the
-other capabilities (ready and an assignment), and `system_event()` turns the events into
-the button commands only when `set_modes` holds.
+The client maps `RepeatMode` ↔ `media_controls::Repeat` in `view_models/player.rs`
+(`repeat_to_media` / `repeat_from_media`): `system_snapshot()` takes modes from the
+last assignment and sets `set_modes` with the other capabilities (ready and an
+assignment), and `Controller::system_player_event()` turns the events into the
+button commands only when `set_modes` holds.
 
 [Qt lifecycle](../../apps/osu-radio-qt/src/runtime.h) keeps the window alive while
 [runtime detach](../../apps/osu-radio-qt/src/runtime.rs) awaits pending attach and
@@ -1130,7 +1119,8 @@ audio. `playerctl shuffle/loop` and the SMTC widget are manual checks. Linux run
 ## System tray
 
 Implementation: live Qt registers a tray icon through [`tray.rs`](../../apps/osu-radio-qt/src/tray.rs)
-when the window attaches; probes (`OSU_RADIO_QT_SMOKE_TEST`) and the offline gallery do not.
+when the window attaches; opt-in smoke probes (`OSU_RADIO_QT_SMOKE_TEST` with
+`--features smoke-probes`) do not.
 Linux uses a `StatusNotifierItem` via `ksni` on the existing runtime
 ([`linux.rs`](../../apps/osu-radio-qt/src/tray/linux.rs)); Windows uses `tray-icon` created on
 the Qt thread, whose messages Qt's loop pumps, and removed in `~LiveWindowMedia` through

@@ -44,7 +44,18 @@ fn sqlite_options(database_url: &str) -> ConnectOptions {
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::connect;
-    use sea_orm::{ConnectionTrait, Statement};
+    use sea_orm::{ConnectionTrait, DatabaseConnection, QueryResult, Statement};
+
+    async fn query_one(connection: &DatabaseConnection, sql: &str) -> QueryResult {
+        connection
+            .query_one_raw(Statement::from_string(
+                connection.get_database_backend(),
+                sql,
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+    }
 
     #[tokio::test]
     async fn memory_url_variants_keep_data_and_do_not_create_files() {
@@ -63,15 +74,7 @@ mod tests {
                 .execute_unprepared("INSERT INTO memory_probe VALUES (42)")
                 .await
                 .unwrap();
-            let row = connection
-                .clone()
-                .query_one_raw(Statement::from_string(
-                    connection.get_database_backend(),
-                    "SELECT id FROM memory_probe",
-                ))
-                .await
-                .unwrap()
-                .unwrap();
+            let row = query_one(&connection.clone(), "SELECT id FROM memory_probe").await;
             assert_eq!(row.try_get::<i32>("", "id").unwrap(), 42);
         }
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
@@ -88,23 +91,9 @@ mod tests {
                 path.to_str().unwrap().to_owned()
             };
             let connection = connect(&url).await.unwrap();
-            let row = connection
-                .query_one_raw(Statement::from_string(
-                    connection.get_database_backend(),
-                    "PRAGMA journal_mode",
-                ))
-                .await
-                .unwrap()
-                .unwrap();
+            let row = query_one(&connection, "PRAGMA journal_mode").await;
             assert_eq!(row.try_get::<String>("", "journal_mode").unwrap(), "wal");
-            let row = connection
-                .query_one_raw(Statement::from_string(
-                    connection.get_database_backend(),
-                    "PRAGMA busy_timeout",
-                ))
-                .await
-                .unwrap()
-                .unwrap();
+            let row = query_one(&connection, "PRAGMA busy_timeout").await;
             assert_eq!(row.try_get::<i32>("", "timeout").unwrap(), 5000);
             connection
                 .execute_unprepared("CREATE TABLE parent (id INTEGER PRIMARY KEY)")
@@ -130,14 +119,7 @@ mod tests {
                 .unwrap();
             drop(connection);
             let reopened = connect(&url).await.unwrap();
-            let row = reopened
-                .query_one_raw(Statement::from_string(
-                    reopened.get_database_backend(),
-                    "SELECT parent_id FROM child",
-                ))
-                .await
-                .unwrap()
-                .unwrap();
+            let row = query_one(&reopened, "SELECT parent_id FROM child").await;
             assert_eq!(row.try_get::<i32>("", "parent_id").unwrap(), 42);
         }
     }

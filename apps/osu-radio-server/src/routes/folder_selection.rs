@@ -1,4 +1,6 @@
-use super::user_data::{OsuFolderResponse, registration_error};
+use std::path::PathBuf;
+
+use super::user_data::{registration_error, unknown_folder, wire_osu_folder};
 use crate::{error::ApiError, state::AppState};
 use axum::{
     Json,
@@ -7,59 +9,17 @@ use axum::{
     http::header,
     response::{IntoResponse, Response},
 };
-use radio_services::{DiscoveryDepth, DiscoveryOptions};
-use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-
-#[derive(Debug, Default, Deserialize)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) struct DiscoverRequest {
-    #[serde(default)]
-    #[cfg_attr(feature = "docs", schema(value_type = Vec<String>))]
-    roots: Vec<PathBuf>,
-    #[serde(default)]
-    depth: Depth,
-}
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-enum Depth {
-    Known,
-    Shallow,
-    #[default]
-    Full,
-}
-
-#[derive(Serialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) enum DiscoveryEvent {
-    Candidate {
-        kind: String,
-        root_path: String,
-        marker_path: String,
-        registered_id: Option<i32>,
-    },
-    Complete,
-}
-#[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) struct MarkerRequest {
-    #[cfg_attr(feature = "docs", schema(value_type = String))]
-    marker_path: PathBuf,
-}
-#[derive(Debug, Serialize)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) struct MetadataResponse {
-    beatmap_count: usize,
-}
+use radio_protocol::{
+    DiscoverFolders, DiscoveryDepth, FolderDiscoveryEvent, FolderMarker, FolderMetadata, OsuFolder,
+};
+use radio_services::DiscoveryOptions;
 
 #[cfg_attr(feature = "docs", utoipa::path(post, path = "/api/user-data/osu-folders/discover", tag = "user-data",
-    request_body = DiscoverRequest, responses((status = OK, body = DiscoveryEvent, content_type = "application/x-ndjson"),
+    request_body = DiscoverFolders, responses((status = OK, body = FolderDiscoveryEvent, content_type = "application/x-ndjson"),
     (status = BAD_REQUEST, body = crate::error::ApiErrorBody), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))))]
 pub(crate) async fn discover(
     State(state): State<AppState>,
-    Json(request): Json<DiscoverRequest>,
+    Json(request): Json<DiscoverFolders>,
 ) -> Result<Response, ApiError> {
     if request.roots.iter().any(|root| !root.is_absolute()) {
         return Err(ApiError::bad_request(
@@ -72,9 +32,9 @@ pub(crate) async fn discover(
         .discover_folders(DiscoveryOptions {
             roots: request.roots,
             depth: match request.depth {
-                Depth::Known => DiscoveryDepth::Known,
-                Depth::Shallow => DiscoveryDepth::Shallow,
-                Depth::Full => DiscoveryDepth::Full,
+                DiscoveryDepth::Known => radio_services::DiscoveryDepth::Known,
+                DiscoveryDepth::Shallow => radio_services::DiscoveryDepth::Shallow,
+                DiscoveryDepth::Full => radio_services::DiscoveryDepth::Full,
             },
             ..DiscoveryOptions::default()
         })
@@ -83,7 +43,7 @@ pub(crate) async fn discover(
         let mut discovery = discovery?;
         let (event, next) = if let Some(candidate) = discovery.next().await {
             (
-                DiscoveryEvent::Candidate {
+                FolderDiscoveryEvent::Candidate {
                     kind: candidate.marker.kind.as_str().into(),
                     root_path: candidate.marker.root_path.to_string_lossy().into_owned(),
                     marker_path: candidate.marker.marker_path.to_string_lossy().into_owned(),
@@ -92,14 +52,10 @@ pub(crate) async fn discover(
                 Some(discovery),
             )
         } else {
-            (DiscoveryEvent::Complete, None)
+            (FolderDiscoveryEvent::Complete, None)
         };
         // All fields are strings/integers; serialization cannot fail for this event.
-        let chunk = serde_json::to_string(&event).map(|mut json| {
-            json.push('\n');
-            json
-        });
-        Some((chunk, next))
+        Some((super::ndjson_line(&event), next))
     });
     Ok((
         [(header::CONTENT_TYPE, "application/x-ndjson")],
@@ -109,58 +65,58 @@ pub(crate) async fn discover(
 }
 
 #[cfg_attr(feature = "docs", utoipa::path(post, path = "/api/user-data/osu-folders/metadata", tag = "user-data",
-    request_body = MarkerRequest, responses((status = OK, body = MetadataResponse),
+    request_body = FolderMarker, responses((status = OK, body = FolderMetadata),
     (status = BAD_REQUEST, body = crate::error::ApiErrorBody), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))))]
 pub(crate) async fn metadata(
     State(state): State<AppState>,
-    Json(request): Json<MarkerRequest>,
-) -> Result<Json<MetadataResponse>, ApiError> {
+    Json(request): Json<FolderMarker>,
+) -> Result<Json<FolderMetadata>, ApiError> {
     let beatmap_count = state
         .services()
         .osu_installations()
-        .folder_metadata(request.marker_path)
+        .folder_metadata(PathBuf::from(request.marker_path))
         .await
         .map_err(registration_error)?;
-    Ok(Json(MetadataResponse { beatmap_count }))
+    Ok(Json(FolderMetadata {
+        beatmap_count: u64::try_from(beatmap_count).unwrap_or(u64::MAX),
+    }))
 }
 
 #[cfg_attr(feature = "docs", utoipa::path(post, path = "/api/user-data/osu-folders/import", tag = "user-data",
-    request_body = MarkerRequest, responses((status = OK, body = OsuFolderResponse),
+    request_body = FolderMarker, responses((status = OK, body = OsuFolder),
     (status = BAD_REQUEST, body = crate::error::ApiErrorBody), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))))]
 pub(crate) async fn import(
     State(state): State<AppState>,
-    Json(request): Json<MarkerRequest>,
-) -> Result<Json<OsuFolderResponse>, ApiError> {
+    Json(request): Json<FolderMarker>,
+) -> Result<Json<OsuFolder>, ApiError> {
     let folder = state
         .services()
         .osu_installations()
-        .import_folder(request.marker_path)
+        .import_folder(PathBuf::from(request.marker_path))
         .await
         .map_err(registration_error)?
         .into_installation();
     state.wake_queue_checks();
-    Ok(Json(folder.into()))
+    Ok(Json(wire_osu_folder(folder)))
 }
 
 #[cfg_attr(feature = "docs", utoipa::path(post, path = "/api/user-data/osu-folders/{id}/import", tag = "user-data",
     params(("id" = i32, Path, description = "The registered folder's id.")),
-    responses((status = OK, body = OsuFolderResponse), (status = NOT_FOUND, body = crate::error::ApiErrorBody),
+    responses((status = OK, body = OsuFolder), (status = NOT_FOUND, body = crate::error::ApiErrorBody),
     (status = BAD_REQUEST, body = crate::error::ApiErrorBody), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))))]
 pub(crate) async fn reimport(
     State(state): State<AppState>,
     RoutePath(id): RoutePath<i32>,
-) -> Result<Json<OsuFolderResponse>, ApiError> {
+) -> Result<Json<OsuFolder>, ApiError> {
     let folder = state
         .services()
         .osu_installations()
         .reimport_folder(id)
         .await
         .map_err(registration_error)?
-        .ok_or_else(|| {
-            ApiError::not_found(format!("No osu! folder is registered with id {id}."))
-        })?;
+        .ok_or_else(|| unknown_folder(id))?;
     state.wake_queue_checks();
-    Ok(Json(folder.into()))
+    Ok(Json(wire_osu_folder(folder)))
 }
 
 #[cfg(all(test, feature = "sqlite"))]

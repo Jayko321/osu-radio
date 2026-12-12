@@ -6,15 +6,21 @@ on:
     branches: [dev]
   release:
     types: [published]
+  workflow_call:
+    inputs:
+      release_tag:
+        required: true
+        type: string
 permissions:
   contents: read
 concurrency:
-  group: aur-${{ github.event_name == 'release' && 'bin' || 'git' }}
+  group: aur-${{ (github.event_name == 'release' || github.event_name == 'workflow_call') && 'bin' || 'git' }}
   cancel-in-progress: false
 jobs:
   prepare:
     if: >-
       github.event_name == 'release' ||
+      github.event_name == 'workflow_call' ||
       (github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
@@ -35,7 +41,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
           PUBLICATION_REVISION: ${{ github.run_number }}
         shell: bash
         run: |
@@ -102,7 +108,7 @@ jobs:
           path: /tmp/recipe
       - name: Publish prepared files
         env:
-          PACKAGE_NAME: osu-radio-${{ github.event_name == 'release' && 'bin' || 'git' }}
+          PACKAGE_NAME: osu-radio-${{ (github.event_name == 'release' || github.event_name == 'workflow_call') && 'bin' || 'git' }}
           AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
           AUR_KNOWN_HOSTS: ${{ secrets.AUR_KNOWN_HOSTS }}
           EVENT_NAME: ${{ github.event_name }}

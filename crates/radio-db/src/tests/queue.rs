@@ -69,15 +69,11 @@ async fn populated_upgrade(database: &Database, url: &str, index: Option<i64>, m
         ("listening_history", "last_played_at_ms", 123_456_i64),
         ("audio_volume", "volume_percent", 37),
     ] {
-        let row = database
-            .connection
-            .query_one_raw(sea_orm::Statement::from_string(
-                database.connection.get_database_backend(),
-                format!("SELECT CAST({column} AS BIGINT) AS value FROM {table}"),
-            ))
-            .await
-            .unwrap()
-            .unwrap();
+        let row = query_one(
+            database,
+            &format!("SELECT CAST({column} AS BIGINT) AS value FROM {table}"),
+        )
+        .await;
         assert_eq!(row.try_get::<i64>("", "value").unwrap(), value);
     }
     if let Some(index) = index {
@@ -191,69 +187,46 @@ async fn repository_contracts(database: &Database, other: &Database, state: &Que
         database.queue().save(state).await.is_err(),
         "pool writes are forbidden"
     );
-    let mut invalids = vec![];
-    let mut bad = state.clone();
-    bad.entries[1].id = bad.entries[0].id;
-    invalids.push(bad);
-    let mut bad = state.clone();
-    bad.entries[0].position = 1;
-    invalids.push(bad);
-    let mut bad = state.clone();
-    bad.current_entry_id = Some(QueueEntryId::new(999).unwrap());
-    invalids.push(bad);
-    let mut bad = state.clone();
-    bad.history_len = 9;
-    invalids.push(bad);
-    let mut bad = state.clone();
-    bad.history_len = usize::MAX;
-    invalids.push(bad);
-    let mut bad = state.clone();
-    bad.entries[0].position = usize::MAX;
-    invalids.push(bad);
-    let mut bad = state.clone();
-    bad.current_entry_id = None;
-    bad.mode = PlaybackMode::Playing;
-    invalids.push(bad);
-    let mut bad = state.clone();
-    bad.current_entry_id = None;
-    bad.mode = PlaybackMode::Paused;
-    invalids.push(bad);
-    let mut bad = state.clone();
-    bad.revision = u64::MAX;
-    invalids.push(bad);
-    let mut bad = state.clone();
-    bad.playback_token = u64::MAX;
-    invalids.push(bad);
-    let mut bad = state.clone();
-    bad.entries[0].check_generation = u64::MAX;
-    invalids.push(bad);
-    let mut bad = state.clone();
-    bad.last_entry_id = 0;
-    invalids.push(bad);
-    let mut bad = state.clone();
-    bad.entries[0].playlist_source.as_mut().unwrap().hash_kind = "unknown".into();
-    invalids.push(bad);
-    let mut bad = state.clone();
-    bad.entries.clear();
-    bad.current_entry_id = None;
-    bad.mode = PlaybackMode::Stopped;
-    bad.history_len = 1;
-    invalids.push(bad);
-    // Keys exist exactly while shuffle is on.
-    let mut bad = state.clone();
-    bad.entries[0].shuffle_order = Some(1);
-    invalids.push(bad);
-    let mut bad = state.clone();
-    bad.shuffle = true;
-    invalids.push(bad);
-    let mut bad = state.clone();
-    bad.shuffle = true;
-    for (key, entry) in (0..).zip(&mut bad.entries) {
-        entry.shuffle_order = Some(key);
-    }
-    bad.entries[7].shuffle_order = None;
-    invalids.push(bad);
-    for bad in invalids {
+    let invalid_mutations: &[fn(&mut QueueState)] = &[
+        |bad| bad.entries[1].id = bad.entries[0].id,
+        |bad| bad.entries[0].position = 1,
+        |bad| bad.current_entry_id = Some(QueueEntryId::new(999).unwrap()),
+        |bad| bad.history_len = 9,
+        |bad| bad.history_len = usize::MAX,
+        |bad| bad.entries[0].position = usize::MAX,
+        |bad| {
+            bad.current_entry_id = None;
+            bad.mode = PlaybackMode::Playing;
+        },
+        |bad| {
+            bad.current_entry_id = None;
+            bad.mode = PlaybackMode::Paused;
+        },
+        |bad| bad.revision = u64::MAX,
+        |bad| bad.playback_token = u64::MAX,
+        |bad| bad.entries[0].check_generation = u64::MAX,
+        |bad| bad.last_entry_id = 0,
+        |bad| bad.entries[0].playlist_source.as_mut().unwrap().hash_kind = "unknown".into(),
+        |bad| {
+            bad.entries.clear();
+            bad.current_entry_id = None;
+            bad.mode = PlaybackMode::Stopped;
+            bad.history_len = 1;
+        },
+        // Keys exist exactly while shuffle is on.
+        |bad| bad.entries[0].shuffle_order = Some(1),
+        |bad| bad.shuffle = true,
+        |bad| {
+            bad.shuffle = true;
+            for (key, entry) in (0..).zip(&mut bad.entries) {
+                entry.shuffle_order = Some(key);
+            }
+            bad.entries[7].shuffle_order = None;
+        },
+    ];
+    for mutate in invalid_mutations {
+        let mut bad = state.clone();
+        mutate(&mut bad);
         assert!(save(database, &bad).await.is_err(), "accepted {bad:?}");
         assert_eq!(database.queue().get().await.unwrap(), *state);
     }
@@ -310,13 +283,7 @@ async fn repository_contracts(database: &Database, other: &Database, state: &Que
         save(database, &candidate).await.unwrap();
         assert!(downgrade_to(database, 11).await.is_err());
         assert_eq!(database.queue().get().await.unwrap(), candidate);
-        assert_eq!(
-            Migrator::get_applied_migrations(&database.connection)
-                .await
-                .unwrap()
-                .len(),
-            17
-        );
+        assert_eq!(applied_migration_count(database).await, 19);
         assert!(
             !SchemaManager::new(&database.connection)
                 .has_table("playback_queue_v11")
@@ -373,13 +340,7 @@ async fn queue_modes_contracts(database: &Database, other: &Database, state: &Qu
     assert_eq!(other.queue().get().await.unwrap(), modes);
     assert!(downgrade_to(database, 11).await.is_err());
     assert_eq!(database.queue().get().await.unwrap(), modes);
-    assert_eq!(
-        Migrator::get_applied_migrations(&database.connection)
-            .await
-            .unwrap()
-            .len(),
-        17
-    );
+    assert_eq!(applied_migration_count(database).await, 19);
     save(database, state).await.unwrap();
 }
 
@@ -391,13 +352,7 @@ async fn migration_rollback(database: &Database) {
     )
     .await;
     assert!(database.migrate().await.is_err());
-    assert_eq!(
-        Migrator::get_applied_migrations(&database.connection)
-            .await
-            .unwrap()
-            .len(),
-        11
-    );
+    assert_eq!(applied_migration_count(database).await, 11);
     assert!(
         !SchemaManager::new(&database.connection)
             .has_table("queue_entries")
@@ -424,13 +379,7 @@ async fn migration_rollback(database: &Database) {
             .await
             .unwrap()
     );
-    assert_eq!(
-        Migrator::get_applied_migrations(&database.connection)
-            .await
-            .unwrap()
-            .len(),
-        11
-    );
+    assert_eq!(applied_migration_count(database).await, 11);
     sql(database, "DROP TABLE playback_queue_v12").await;
     database.migrate().await.unwrap();
     assert_eq!(database.queue().get().await.unwrap().entries.len(), 8);
@@ -438,33 +387,22 @@ async fn migration_rollback(database: &Database) {
 }
 
 async fn downgrade_guards(database: &Database, state: &QueueState) {
-    let mut candidates = vec![];
-    let mut bad = state.clone();
-    bad.entries[0].title = Some("Changed snapshot".into());
-    candidates.push(bad);
-    let mut bad = state.clone();
-    bad.entries[0].title_unicode = Some("Changed Unicode".into());
-    candidates.push(bad);
-    let mut bad = state.clone();
-    bad.entries[0].artist = Some("Changed artist".into());
-    candidates.push(bad);
-    let mut bad = state.clone();
-    bad.entries[0].artist_unicode = Some("Changed artist Unicode".into());
-    candidates.push(bad);
-    let mut bad = state.clone();
-    bad.entries[0].difficulty_name = Some("Changed difficulty".into());
-    candidates.push(bad);
-    let mut bad = state.clone();
-    bad.entries[0].availability = QueueAvailability::Available;
-    bad.waiting_for_check = false;
-    candidates.push(bad);
-    let mut bad = state.clone();
-    bad.entries[0].check_generation = 1;
-    candidates.push(bad);
-    let mut bad = state.clone();
-    bad.entries[0].audio_source = Some(SourceType::Local("changed path".into()));
-    candidates.push(bad);
-    for candidate in candidates {
+    let mutations: &[fn(&mut QueueState)] = &[
+        |bad| bad.entries[0].title = Some("Changed snapshot".into()),
+        |bad| bad.entries[0].title_unicode = Some("Changed Unicode".into()),
+        |bad| bad.entries[0].artist = Some("Changed artist".into()),
+        |bad| bad.entries[0].artist_unicode = Some("Changed artist Unicode".into()),
+        |bad| bad.entries[0].difficulty_name = Some("Changed difficulty".into()),
+        |bad| {
+            bad.entries[0].availability = QueueAvailability::Available;
+            bad.waiting_for_check = false;
+        },
+        |bad| bad.entries[0].check_generation = 1,
+        |bad| bad.entries[0].audio_source = Some(SourceType::Local("changed path".into())),
+    ];
+    for mutate in mutations {
+        let mut candidate = state.clone();
+        mutate(&mut candidate);
         save(database, &candidate).await.unwrap();
         assert!(downgrade_to(database, 11).await.is_err());
         assert_eq!(database.queue().get().await.unwrap(), candidate);
@@ -478,13 +416,7 @@ async fn downgrade_guards(database: &Database, state: &QueueState) {
                 .audio_source_id,
             Some(91)
         );
-        assert_eq!(
-            Migrator::get_applied_migrations(&database.connection)
-                .await
-                .unwrap()
-                .len(),
-            17
-        );
+        assert_eq!(applied_migration_count(database).await, 19);
         save(database, state).await.unwrap();
     }
     let mut boundary = state.clone();
@@ -561,16 +493,17 @@ async fn waiting_migration(database: &Database, url: &str) {
     assert_eq!(database.queue().get().await.unwrap(), state);
     let reopened = Database::connect(url).await.unwrap();
     assert_eq!(reopened.queue().get().await.unwrap(), state);
-    for mutation in [0, 1, 2] {
+    let invalid_waiting: &[fn(&mut QueueState)] = &[
+        |bad| bad.mode = PlaybackMode::Stopped,
+        |bad| {
+            bad.current_entry_id = None;
+            bad.mode = PlaybackMode::Stopped;
+        },
+        |bad| bad.entries[0].availability = QueueAvailability::Available,
+    ];
+    for mutate in invalid_waiting {
         let mut bad = state.clone();
-        match mutation {
-            0 => bad.mode = PlaybackMode::Stopped,
-            1 => {
-                bad.current_entry_id = None;
-                bad.mode = PlaybackMode::Stopped;
-            }
-            _ => bad.entries[0].availability = QueueAvailability::Available,
-        }
+        mutate(&mut bad);
         assert!(save(database, &bad).await.is_err());
         assert_eq!(database.queue().get().await.unwrap(), state);
     }
@@ -590,13 +523,7 @@ async fn waiting_migration(database: &Database, url: &str) {
             .contains("waiting intent cannot be reconstructed")
     );
     assert_eq!(database.queue().get().await.unwrap(), assigned);
-    assert_eq!(
-        Migrator::get_applied_migrations(&database.connection)
-            .await
-            .unwrap()
-            .len(),
-        17
-    );
+    assert_eq!(applied_migration_count(database).await, 19);
     assigned.entries[0].availability = QueueAvailability::Available;
     save(database, &assigned).await.unwrap();
     downgrade_to(database, 12).await.unwrap();
@@ -658,13 +585,7 @@ async fn launch_source_migration(database: &Database, url: &str) {
                     .contains("launch source cannot be reconstructed")
             );
             assert_eq!(database.queue().get().await.unwrap(), rebound);
-            assert_eq!(
-                Migrator::get_applied_migrations(&database.connection)
-                    .await
-                    .unwrap()
-                    .len(),
-                17
-            );
+            assert_eq!(applied_migration_count(database).await, 19);
         }
         for invalid in [
             "UPDATE playback_queue SET launch_audio_kind = NULL, launch_audio_source_id = 91",

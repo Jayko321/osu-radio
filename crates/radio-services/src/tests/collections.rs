@@ -19,6 +19,9 @@ fn imported(title: &str) -> ImportedSnapshot {
     sets[0].beatmaps[0].md5_hash = Some(A.into());
     sets[0].beatmaps[1].md5_hash = Some(B.into());
     sets[0].beatmaps.push(ImportedBeatmap {
+        stars: None,
+        status: None,
+        osu_last_played_at_ms: None,
         md5_hash: Some(C.into()),
         hash: Some(A.into()),
         difficulty_name: Some("Extra".into()),
@@ -350,20 +353,16 @@ pub(super) async fn contracts(database: &TestDatabase) {
 }
 
 async fn install_failure(database: &TestDatabase) {
-    #[cfg(feature = "sqlite")]
-    sql(database, &format!("CREATE TRIGGER fail_collection BEFORE INSERT ON playlist_items WHEN NEW.beatmap_hash = '{C}' BEGIN SELECT RAISE(ABORT, 'forced collection failure'); END")).await;
-    #[cfg(feature = "postgres")]
-    {
-        sql(database, &format!("CREATE FUNCTION fail_collection() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.beatmap_hash = '{C}' THEN RAISE EXCEPTION 'forced collection failure'; END IF; RETURN NEW; END $$")).await;
-        sql(database, "CREATE TRIGGER fail_collection BEFORE INSERT ON playlist_items FOR EACH ROW EXECUTE FUNCTION fail_collection()").await;
-    }
+    install_abort_trigger(
+        database,
+        "fail_collection",
+        "INSERT",
+        "playlist_items",
+        Some(&format!("NEW.beatmap_hash = '{C}'")),
+        "forced collection failure",
+    )
+    .await;
 }
 async fn remove_failure(database: &TestDatabase) {
-    #[cfg(feature = "sqlite")]
-    sql(database, "DROP TRIGGER fail_collection").await;
-    #[cfg(feature = "postgres")]
-    {
-        sql(database, "DROP TRIGGER fail_collection ON playlist_items").await;
-        sql(database, "DROP FUNCTION fail_collection()").await;
-    }
+    remove_abort_trigger(database, "fail_collection", "playlist_items").await;
 }

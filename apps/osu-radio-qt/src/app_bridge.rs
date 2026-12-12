@@ -1,11 +1,11 @@
 //! Typed Qt projection; workflows remain in osu-radio-client.
-use crate::runtime::{RuntimeContext, ffi as native};
+use crate::runtime::{RuntimeContext, ffi as native, lock};
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QByteArray, QList, QString, QVariant};
 use osu_radio_client::{
     ServerOptions, Track,
     controller::{AppCommand, AppController, AppUpdate, ConnectionStatus, MediaTicket},
-    view_models::TrackSort,
+    view_models::{SettingsGroup, TrackSort},
 };
 use std::{
     pin::Pin,
@@ -42,17 +42,10 @@ pub mod ffi {
     unsafe extern "C++" {
         include!("cxx-qt-lib/qstring.h");
         type QString = cxx_qt_lib::QString;
-        include!("cxx-qt-lib/qhash.h");
-        type QHash_i32_QByteArray = cxx_qt_lib::QHash<cxx_qt_lib::QHashPair_i32_QByteArray>;
-        include!("cxx-qt-lib/qvariant.h");
-        type QVariant = cxx_qt_lib::QVariant;
         include!("cxx-qt-lib/qlist.h");
+        include!("cxx-qt-lib/qvariant.h");
         #[cxx_name = "QVariantList"]
         type QVariantList = super::VariantList;
-        include!("cxx-qt-lib/qmodelindex.h");
-        type QModelIndex = cxx_qt_lib::QModelIndex;
-        include!("cxx-qt-lib/qvector.h");
-        type QVector_i32 = cxx_qt_lib::QVector<i32>;
     }
     extern "RustQt" {
         #[qobject]
@@ -102,8 +95,6 @@ pub mod ffi {
     impl cxx_qt::Threading for AppBridge {}
 }
 
-// Independent operation flags are exposed as individual typed QML properties.
-#[allow(clippy::struct_excessive_bools)]
 pub struct AppBridgeRust {
     connection_status: QString,
     connected: bool,
@@ -214,10 +205,7 @@ impl ffi::AppBridge {
                     bytes,
                 } = update
                 {
-                    let controller = callback_slot
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone();
+                    let controller = lock(&callback_slot).clone();
                     if let Some(controller) = controller {
                         let ack = ArtworkAck {
                             controller,
@@ -232,9 +220,7 @@ impl ffi::AppBridge {
                     let _ = thread.queue(move |object| object.apply(update));
                 }
             });
-            *slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(controller.clone());
+            *lock(&slot) = Some(controller.clone());
             context.retain(controller.clone());
             self.as_mut().library_mut().rust_mut().controller = Some(controller.clone());
             self.as_mut().playlists_mut().rust_mut().controller = Some(controller.clone());
@@ -242,28 +228,28 @@ impl ffi::AppBridge {
             self.as_mut().player_mut().rust_mut().controller = Some(controller.clone());
             self.as_mut().queue_mut().rust_mut().controller = Some(controller.clone());
             self.as_mut().rust_mut().controller = Some(controller);
-            let unicode_error = self
-                .settings_ref()
-                .track_name_preferences_message
-                .to_string();
-            let discord_error = self.settings_ref().discord_preference_message.to_string();
             self.command(AppCommand::SetDiscordRichPresence(
                 self.settings_ref().discord_rich_presence,
             ));
             self.command(AppCommand::SetTrackNamePreferences(
                 self.settings_ref().track_name_preferences(),
             ));
-            if !unicode_error.is_empty() {
-                self.command(AppCommand::ReportSettingsError {
-                    group: osu_radio_client::view_models::SettingsGroup::Unicode,
-                    message: unicode_error,
-                });
-            }
-            if !discord_error.is_empty() {
-                self.command(AppCommand::ReportSettingsError {
-                    group: osu_radio_client::view_models::SettingsGroup::Discord,
-                    message: discord_error,
-                });
+            for (group, message) in [
+                (
+                    SettingsGroup::Unicode,
+                    &self.settings_ref().track_name_preferences_message,
+                ),
+                (
+                    SettingsGroup::Discord,
+                    &self.settings_ref().discord_preference_message,
+                ),
+            ] {
+                if !message.is_empty() {
+                    self.command(AppCommand::ReportSettingsError {
+                        group,
+                        message: message.to_string(),
+                    });
+                }
             }
         }
         self.command(AppCommand::Connect);
@@ -306,12 +292,9 @@ impl ffi::AppBridge {
             .model
             .pin_mut()
             .update_artwork(epoch, affected);
-        if self
-            .player_ref()
-            .selected_cover_id
-            .is_some_and(|cover| affected.contains(&cover))
+        if let Some(cover) = self.player_ref().selected_cover_id
+            && affected.contains(&cover)
         {
-            let cover = self.player_ref().selected_cover_id.unwrap_or(-1);
             let url = native::selected_artwork_url(epoch, cover);
             if !url.is_empty() {
                 self.as_mut().player_mut().set_selected_artwork_url(url);
@@ -324,13 +307,13 @@ impl ffi::AppBridge {
             .update_artwork(epoch, affected);
     }
     fn media_track(&self, id: i32) -> Option<&Track> {
-        if self
+        if let Some(track) = self
             .player_ref()
             .selected_track
             .as_ref()
-            .is_some_and(|track| track.audio_source_id == id)
+            .filter(|track| track.audio_source_id == id)
         {
-            return self.player_ref().selected_track.as_ref();
+            return Some(track);
         }
         let library = &self.library_ref().model;
         let playlists = &self.playlists_ref().model;
@@ -340,17 +323,8 @@ impl ffi::AppBridge {
             (library, playlists)
         };
         first
-            .audio_rows
-            .get(&id)
-            .and_then(|index| first.rows.get(*index))
-            .map(|row| &row.track)
-            .or_else(|| {
-                second
-                    .audio_rows
-                    .get(&id)
-                    .and_then(|index| second.rows.get(*index))
-                    .map(|row| &row.track)
-            })
+            .track_by_audio_id(id)
+            .or_else(|| second.track_by_audio_id(id))
             .or_else(|| {
                 self.queue_ref()
                     .queue_state
@@ -537,11 +511,9 @@ impl ffi::AppBridge {
                 self.library_mut().set_selected_audio_id(id.unwrap_or(-1));
             }
             AppUpdate::TrackSort(sort) => {
-                self.as_mut()
-                    .library_mut()
-                    .project_track_sort(track_sort_index(sort));
-                self.playlists_mut()
-                    .project_track_sort(track_sort_index(sort));
+                let index = track_sort_index(sort);
+                self.as_mut().library_mut().project_track_sort(index);
+                self.playlists_mut().project_track_sort(index);
             }
             AppUpdate::TrackSelected(_) | AppUpdate::Artwork { .. } => {}
             AppUpdate::FoldersReplaced(folders) => self.settings_mut().project_folders(folders),
@@ -657,6 +629,7 @@ pub(crate) const fn track_sort_from_index(index: i32) -> Option<TrackSort> {
         0 => Some(TrackSort::TitleAsc),
         1 => Some(TrackSort::ArtistAsc),
         2 => Some(TrackSort::RecentlyPlayed),
+        3 => Some(TrackSort::RecentlyListened),
         _ => None,
     }
 }
@@ -665,6 +638,7 @@ pub(crate) const fn track_sort_index(sort: TrackSort) -> i32 {
         TrackSort::TitleAsc => 0,
         TrackSort::ArtistAsc => 1,
         TrackSort::RecentlyPlayed => 2,
+        TrackSort::RecentlyListened => 3,
     }
 }
 struct ArtworkAck {
@@ -834,12 +808,13 @@ mod tests {
             (0, TrackSort::TitleAsc),
             (1, TrackSort::ArtistAsc),
             (2, TrackSort::RecentlyPlayed),
+            (3, TrackSort::RecentlyListened),
         ] {
             assert_eq!(track_sort_from_index(index), Some(sort));
             assert_eq!(track_sort_index(sort), index);
         }
         assert!(track_sort_from_index(-1).is_none());
-        assert!(track_sort_from_index(3).is_none());
+        assert!(track_sort_from_index(4).is_none());
     }
     fn first_media_reorder(
         bridge: &mut Pin<&mut ffi::AppBridge>,
@@ -910,18 +885,23 @@ mod tests {
         use osu_radio_client::models::{QueueAvailability, QueueEntryId};
         let maximum = QueueEntryId::new(i64::MAX).unwrap();
         let large = QueueEntryId::new(9_007_199_254_740_993).unwrap();
-        let mut view = osu_radio_client::mock::MockState::default().queue.view;
-        Arc::make_mut(&mut view.entries).truncate(2);
-        let mut first = view.entries[0].clone();
-        first.id = large;
-        first.playlist_item_id = Some(88);
-        first.track = track(42, 52, "Duplicate");
+        let first = osu_radio_client::view_models::QueueRow {
+            id: large,
+            position: 0,
+            audio_source_id: Some(42),
+            playlist_item_id: Some(88),
+            availability: QueueAvailability::Available,
+            track: track(42, 52, "Duplicate"),
+        };
         let mut second = first.clone();
         second.id = maximum;
         second.position = 1;
-        view.entries = vec![first, second].into();
-        view.current_entry_id = None;
-        view.history_len = 1;
+        let mut view = osu_radio_client::view_models::QueueView {
+            entries: vec![first, second].into(),
+            current_entry_id: None,
+            history_len: 1,
+            ..Default::default()
+        };
         assert_eq!(
             crate::qt_view_models::queue_start_index(&view),
             1,

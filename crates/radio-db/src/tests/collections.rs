@@ -5,18 +5,9 @@ pub(super) async fn migration_contracts(database: &Database) {
     crate::migrations::Migrator::up(&database.connection, Some(10))
         .await
         .unwrap();
-    let installation = database
-        .osu_installations()
-        .register(&marker("collections-upgrade"), None)
-        .await
-        .unwrap()
-        .into_installation();
+    let installation = register_installation(database, "collections-upgrade").await;
     let imported = snapshot("Original", "/collections-upgrade/audio");
-    let set = database
-        .beatmap_sets()
-        .insert(installation.id, &imported[0])
-        .await
-        .unwrap();
+    let set = insert_legacy_set(database, installation.id, &imported[0]).await;
     let map = insert_legacy_beatmap(database, set.id, &imported[0].beatmaps[0], None, None, None)
         .await
         .unwrap();
@@ -30,15 +21,11 @@ pub(super) async fn migration_contracts(database: &Database) {
         .await
         .unwrap();
     assert_eq!(read_v11_beatmap(database, map.id).await, Some(map));
-    let row = database
-        .connection
-        .query_one_raw(sea_orm::Statement::from_string(
-            database.connection.get_database_backend(),
-            "SELECT hash_kind FROM playlist_items WHERE id = 801",
-        ))
-        .await
-        .unwrap()
-        .unwrap();
+    let row = query_one(
+        database,
+        "SELECT hash_kind FROM playlist_items WHERE id = 801",
+    )
+    .await;
     assert_eq!(row.try_get::<String>("", "hash_kind").unwrap(), "source");
     // Downgrade removes new columns only when no collection identity or MD5 membership would be lost.
     crate::migrations::Migrator::down(&database.connection, Some(1))

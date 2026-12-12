@@ -49,7 +49,7 @@ async fn serve() -> Result<()> {
         .context("Failed to read the bound address")?;
 
     println!("osu-radio server listening on http://{address}");
-    println!("GET http://{address}/api/beatmap-sets returns every stored beatmap set.");
+    println!("GET http://{address}/api/tracks returns every stored track.");
     println!("GET http://{address}/api/user-data returns the stored settings and osu! folders.");
     #[cfg(feature = "docs")]
     println!(

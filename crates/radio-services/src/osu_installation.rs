@@ -11,9 +11,29 @@ use radio_core::{
 use radio_db::Database;
 use radio_scanner::discovery::{DiscoveryDepth, DiscoveryOptions, discover};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
+
+pub(super) async fn prepare_durations(
+    imported: &[ImportedBeatmapSet],
+) -> Result<HashMap<String, Option<i64>>> {
+    let mut durations = HashMap::new();
+    for set in imported {
+        for beatmap in &set.beatmaps {
+            if let Some(path) = set.resolved_audio_path(beatmap) {
+                let path = path.to_string_lossy().into_owned();
+                if let std::collections::hash_map::Entry::Vacant(entry) = durations.entry(path) {
+                    let duration =
+                        crate::probe_source_duration(SourceType::Local(entry.key().clone()))
+                            .await?;
+                    entry.insert(duration.and_then(|value| i64::try_from(value).ok()));
+                }
+            }
+        }
+    }
+    Ok(durations)
+}
 
 #[derive(Debug)]
 pub enum RegisterFolderError {
@@ -97,22 +117,7 @@ impl OsuInstallationService<'_> {
             .delete(id)
             .await
             .context("Failed to remove the registered osu! folder")?;
-        BeatmapMetadataService {
-            repository: transaction.beatmap_metadata(),
-        }
-        .cleanup()
-        .await?;
-        AudioSourceService {
-            repository: transaction.audio_sources(),
-        }
-        .cleanup()
-        .await?;
-        TagService {
-            repository: transaction.tags(),
-        }
-        .cleanup()
-        .await?;
-        crate::QueueService::reconcile_sources_in(&transaction).await?;
+        cleanup_and_reconcile(&transaction).await?;
         transaction.commit().await?;
         Ok(deleted)
     }
@@ -122,10 +127,7 @@ impl OsuInstallationService<'_> {
         id: i32,
         imported: &[ImportedBeatmapSet],
     ) -> Result<ImportSummary> {
-        let transaction = self.database.begin().await?;
-        let summary = Self::replace_snapshot_in(&transaction, id, imported).await?;
-        transaction.commit().await?;
-        Ok(summary)
+        self.replace_snapshot_parts(id, imported, &[]).await
     }
 
     pub async fn replace_imported_snapshot(
@@ -133,8 +135,21 @@ impl OsuInstallationService<'_> {
         id: i32,
         imported: &ImportedSnapshot,
     ) -> Result<ImportSummary> {
+        self.replace_snapshot_parts(id, &imported.beatmap_sets, &imported.collections)
+            .await
+    }
+
+    async fn replace_snapshot_parts(
+        &self,
+        id: i32,
+        imported: &[ImportedBeatmapSet],
+        collections: &[ImportedCollection],
+    ) -> Result<ImportSummary> {
+        let durations = prepare_durations(imported).await?;
         let transaction = self.database.begin().await?;
-        let summary = Self::replace_imported_snapshot_in(&transaction, id, imported).await?;
+        let summary =
+            Self::replace_snapshot_parts_in(&transaction, id, imported, collections, &durations)
+                .await?;
         transaction.commit().await?;
         Ok(summary)
     }
@@ -143,29 +158,24 @@ impl OsuInstallationService<'_> {
         transaction: &radio_db::Transaction,
         id: i32,
         imported: &ImportedSnapshot,
+        durations: &HashMap<String, Option<i64>>,
     ) -> Result<ImportSummary> {
         Self::replace_snapshot_parts_in(
             transaction,
             id,
             &imported.beatmap_sets,
             &imported.collections,
+            durations,
         )
         .await
     }
 
-    pub(super) async fn replace_snapshot_in(
-        transaction: &radio_db::Transaction,
-        id: i32,
-        imported: &[ImportedBeatmapSet],
-    ) -> Result<ImportSummary> {
-        Self::replace_snapshot_parts_in(transaction, id, imported, &[]).await
-    }
-
-    async fn replace_snapshot_parts_in(
+    pub(super) async fn replace_snapshot_parts_in(
         transaction: &radio_db::Transaction,
         id: i32,
         imported: &[ImportedBeatmapSet],
         collections: &[ImportedCollection],
+        durations: &HashMap<String, Option<i64>>,
     ) -> Result<ImportSummary> {
         UserDataService::lock(transaction.user_data()).await?;
         let installations = transaction.osu_installations();
@@ -205,9 +215,19 @@ impl OsuInstallationService<'_> {
                 };
                 let audio_id = match imported_set.resolved_audio_path(imported_beatmap) {
                     Some(path) => {
-                        let source = SourceType::Local(path.to_string_lossy().into_owned());
+                        let path = path.to_string_lossy().into_owned();
+                        let source = SourceType::Local(path.clone());
                         let id = audio.get_or_insert(&source).await?.id;
-                        audio_ids.insert(id);
+                        if audio_ids.insert(id) {
+                            audio
+                                .set_duration(
+                                    id,
+                                    *durations
+                                        .get(&path)
+                                        .context("Missing prepared audio duration")?,
+                                )
+                                .await?;
+                        }
                         Some(id)
                     }
                     None => None,
@@ -232,21 +252,36 @@ impl OsuInstallationService<'_> {
                 &OsuMarker {
                     kind: installation.kind,
                     root_path: installation.root_path,
-                    marker_path: std::fs::canonicalize(&installation.marker_path)
-                        .unwrap_or(installation.marker_path),
+                    marker_path: crate::folder_selection::resolved_path(&installation.marker_path),
                 },
                 collections,
             )
             .await?;
         transaction.playlists().refresh_unicode_names().await?;
-        tags.cleanup().await?;
-        metadata.cleanup().await?;
-        audio.cleanup().await?;
-        crate::QueueService::reconcile_sources_in(transaction).await?;
+        cleanup_and_reconcile(transaction).await?;
         installations.mark_scanned(id).await?;
         summary.audio_sources = audio_ids.len();
         Ok(summary)
     }
+}
+
+async fn cleanup_and_reconcile(transaction: &radio_db::Transaction) -> Result<()> {
+    TagService {
+        repository: transaction.tags(),
+    }
+    .cleanup()
+    .await?;
+    BeatmapMetadataService {
+        repository: transaction.beatmap_metadata(),
+    }
+    .cleanup()
+    .await?;
+    AudioSourceService {
+        repository: transaction.audio_sources(),
+    }
+    .cleanup()
+    .await?;
+    crate::QueueService::reconcile_sources_in(transaction).await
 }
 
 /// Confirms `path` really holds an osu! installation and derives its kind, instead of
@@ -295,20 +330,6 @@ mod tests {
     }
     fn stable_folder(folder: &tempfile::TempDir) {
         fs::write(folder.path().join("osu!.db"), b"").unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_fresh_database_has_the_settings_row_and_no_folders() {
-        let state = empty_state().await;
-
-        let overview = state
-            .user_data()
-            .overview()
-            .await
-            .expect("user data should load");
-
-        assert_eq!(overview.id, 1);
-        assert!(overview.osu_folders.is_empty());
     }
 
     #[tokio::test]

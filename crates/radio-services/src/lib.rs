@@ -9,45 +9,114 @@
 )]
 
 mod audio_mods;
+mod audio_settings;
+mod audio_source;
+mod beatmap;
+mod beatmap_metadata;
+mod beatmap_set;
+mod duration;
+mod folder_selection;
+mod listening_history;
+mod osu_installation;
+mod playlist;
+mod queue;
+mod search;
+mod tag;
+mod user_data;
+
 pub use audio_mods::{
     AudioModsError, AudioModsMode, AudioModsPatch, AudioModsProfile, AudioModsService,
     AudioModsSettings,
 };
-mod audio_settings;
-mod audio_source;
 pub use audio_settings::{AudioSettings, AudioSettingsError, AudioSettingsService};
-mod beatmap;
-mod beatmap_metadata;
-mod beatmap_set;
-mod folder_selection;
-mod listening_history;
-pub use listening_history::ListeningHistoryService;
-mod osu_installation;
+pub use audio_source::AudioSourceService;
+pub use beatmap::BeatmapService;
+pub use beatmap_metadata::BeatmapMetadataService;
+pub use beatmap_set::{BeatmapSetService, BeatmapSetWithAudio, LibraryTrack, TrackDifficulty};
+pub use duration::probe_source_duration;
 pub use folder_selection::{DiscoveryDepth, DiscoveryOptions, FolderCandidate, FolderDiscovery};
-mod playlist;
-mod queue;
+pub use listening_history::ListeningHistoryService;
+pub use osu_installation::{FolderChanges, OsuInstallationService, RegisterFolderError};
 pub use playlist::{
     MAX_PLAYLIST_COVER_BYTES, Playlist, PlaylistError, PlaylistItem, PlaylistService,
     PlaylistSummary,
 };
-mod tag;
-mod user_data;
 pub use queue::{
     PlaybackAssignment, PlaybackCommand, PlaybackMode, QueueAvailability, QueueCheck, QueueEntry,
     QueueEntryId, QueueError, QueueItemRef, QueueLaunchSource, QueuePlacement, QueuePlaylistSource,
     QueueService, QueueSnapshot, QueueSnapshotEntry, QueueState, RepeatMode,
 };
+pub use radio_db::{RegisteredInstallation, metadata_hash, model};
 pub use tag::TagService;
+pub use user_data::{UserDataOverview, UserDataService};
 
 use anyhow::Result;
-pub use audio_source::AudioSourceService;
-pub use beatmap::BeatmapService;
-pub use beatmap_metadata::BeatmapMetadataService;
-pub use beatmap_set::{BeatmapSetService, BeatmapSetWithAudio, LibraryTrack, TrackDifficulty};
-pub use osu_installation::{FolderChanges, OsuInstallationService, RegisterFolderError};
-use radio_db::Database;
-pub use radio_db::{RegisteredInstallation, metadata_hash, model};
-pub use user_data::{UserDataOverview, UserDataService};
+use radio_db::{Database, Transaction, model::SourceType};
+use std::collections::HashMap;
+
+pub(crate) struct SourceMeta {
+    pub dates: HashMap<(String, String), i64>,
+    pub volumes: HashMap<(String, String), u8>,
+    pub mods: HashMap<(String, String), AudioModsProfile>,
+}
+
+impl SourceMeta {
+    pub(crate) fn key(source: &SourceType) -> (String, String) {
+        (source.kind().to_owned(), source.location().to_owned())
+    }
+
+    pub(crate) async fn load(transaction: &Transaction, sources: &[SourceType]) -> Result<Self> {
+        Ok(Self {
+            dates: transaction.listening_history().for_sources(sources).await?,
+            volumes: transaction.audio_volume().for_sources(sources).await?,
+            mods: transaction.audio_mods().for_sources(sources).await?,
+        })
+    }
+}
+
+pub(crate) async fn fill_tracks_meta(
+    transaction: &Transaction,
+    tracks: &mut [LibraryTrack],
+) -> Result<()> {
+    let ids: Vec<_> = tracks.iter().map(|t| t.audio_source_id).collect();
+    let dates = transaction
+        .listening_history()
+        .for_audio_sources(&ids)
+        .await?;
+    let volumes = transaction.audio_volume().for_audio_sources(&ids).await?;
+    let mods = transaction.audio_mods().for_audio_sources(&ids).await?;
+    for track in tracks {
+        track.last_played_at_ms = dates.get(&track.audio_source_id).copied();
+        track.volume_percent = volumes.get(&track.audio_source_id).copied();
+        track.mods = mods.get(&track.audio_source_id).copied();
+    }
+    Ok(())
+}
+
+pub(crate) async fn fill_playlist_meta(
+    transaction: &Transaction,
+    playlist: &mut Playlist,
+) -> Result<()> {
+    let ids: Vec<_> = playlist
+        .items
+        .iter()
+        .filter_map(|i| i.audio_source_id)
+        .collect();
+    let dates = transaction
+        .listening_history()
+        .for_audio_sources(&ids)
+        .await?;
+    let volumes = transaction.audio_volume().for_audio_sources(&ids).await?;
+    let mods = transaction.audio_mods().for_audio_sources(&ids).await?;
+    for item in &mut playlist.items {
+        item.last_played_at_ms = item.audio_source_id.and_then(|id| dates.get(&id).copied());
+        item.volume_percent = item
+            .audio_source_id
+            .and_then(|id| volumes.get(&id).copied());
+        item.mods = item.audio_source_id.and_then(|id| mods.get(&id).copied());
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ImportSummary {

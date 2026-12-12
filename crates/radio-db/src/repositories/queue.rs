@@ -60,13 +60,17 @@ impl QueueRepository<'_> {
         let mut checks = Vec::new();
         let mut cursor = None;
         // Page candidates rather than binding the unbounded list of failed checks into SQL.
+        let priority_expr =
+            "CASE WHEN q.waiting_for_check AND e.id = q.current_entry_id THEN 0 ELSE 1 END";
         loop {
             let page_size = 100;
-            let after = cursor.map_or_else(String::new, |(priority, position)| format!(
-                " AND (CASE WHEN q.waiting_for_check AND e.id = q.current_entry_id THEN 0 ELSE 1 END > {priority} OR (CASE WHEN q.waiting_for_check AND e.id = q.current_entry_id THEN 0 ELSE 1 END = {priority} AND e.position > {position}))"
-            ));
+            let after = cursor.map_or_else(String::new, |(priority, position)| {
+                format!(
+                    " AND ({priority_expr} > {priority} OR ({priority_expr} = {priority} AND e.position > {position}))"
+                )
+            });
             let sql = format!(
-                "SELECT e.id, e.check_generation, e.audio_source_id, e.audio_kind, e.audio_location, e.position, CAST(CASE WHEN q.waiting_for_check AND e.id = q.current_entry_id THEN 0 ELSE 1 END AS INTEGER) AS priority FROM queue_entries e CROSS JOIN playback_queue q WHERE q.id = 1 AND e.availability = 'checking' AND e.audio_source_id IS NOT NULL AND e.audio_kind IS NOT NULL AND e.audio_location IS NOT NULL{after} ORDER BY priority, e.position LIMIT {page_size}"
+                "SELECT e.id, e.check_generation, e.audio_source_id, e.audio_kind, e.audio_location, e.position, CAST({priority_expr} AS INTEGER) AS priority FROM queue_entries e CROSS JOIN playback_queue q WHERE q.id = 1 AND e.availability = 'checking' AND e.audio_source_id IS NOT NULL AND e.audio_kind IS NOT NULL AND e.audio_location IS NOT NULL{after} ORDER BY priority, e.position LIMIT {page_size}"
             );
             let page = super::query_all::<Pending>(
                 &self.connection,

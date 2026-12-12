@@ -746,8 +746,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
+ "js-sys",
  "num-traits",
  "serde",
+ "wasm-bindgen",
  "windows-link",
 ]
 
@@ -2985,6 +2987,7 @@ dependencies = [
  "discord-rich-presence",
  "osu-radio-media-controls",
  "osu-radio-player",
+ "radio-protocol",
  "reqwest",
  "serde",
  "serde_json",
@@ -3014,7 +3017,7 @@ dependencies = [
 
 [[package]]
 name = "osu-radio-qt"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "cxx",
  "cxx-qt",
@@ -3031,7 +3034,7 @@ dependencies = [
 
 [[package]]
 name = "osu-radio-server"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -3039,9 +3042,9 @@ dependencies = [
  "futures-util",
  "http-body-util",
  "image",
- "lofty",
  "osu-radio-client",
  "radio-core",
+ "radio-protocol",
  "radio-services",
  "serde",
  "serde_json",
@@ -3383,6 +3386,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "radio-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "utoipa",
+]
+
+[[package]]
 name = "radio-scanner"
 version = "0.1.0"
 dependencies = [
@@ -3402,11 +3414,14 @@ name = "radio-services"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "fastrand",
  "image",
+ "lofty",
  "radio-core",
  "radio-db",
  "radio-scanner",
+ "regex",
  "sea-orm",
  "serde_json",
  "tempfile",

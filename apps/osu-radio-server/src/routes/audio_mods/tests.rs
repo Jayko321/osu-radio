@@ -1,33 +1,12 @@
 use super::*;
-use crate::test_support::{beatmap_set, state_with};
+use crate::test_support::{
+    TestServer, audio_ids, beatmap_set, json_request as request, next_ndjson_frame, state_with,
+};
 use axum::{body::Body, http::Request};
-use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
 const SETTINGS: &str = "/api/user-data/audio-mods";
-
-async fn request(state: &AppState, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
-    let response = crate::routes::router(state.clone())
-        .oneshot(
-            Request::builder()
-                .method(method)
-                .uri(path)
-                .header("content-type", "application/json")
-                .body(Body::from(serde_json::to_vec(&body).unwrap()))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let status = response.status();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
-}
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // Check atomic rejection and merged PATCH through both routers.
@@ -38,13 +17,7 @@ async fn validation_preserves_settings_and_profiles_without_partial_writes() {
         defaults,
         json!({"individual_mods_enabled":false,"global_profile":{"mode":"none","speed_percent":100,"adjust_pitch":false}})
     );
-    let id = state
-        .services()
-        .beatmap_sets()
-        .search_tracks("")
-        .await
-        .unwrap()[0]
-        .audio_source_id;
+    let id = audio_ids(&state).await[0];
     let path = format!("/api/audio-sources/{id}/mods");
     let profile = json!({"mode":"dt","speed_percent":120,"adjust_pitch":true});
     assert_eq!(
@@ -258,12 +231,7 @@ async fn stored_profiles_reach_rest_and_ndjson_without_changing_the_launch() {
             .await
             .unwrap();
         let mut body = response.into_body();
-        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), body.frame())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let event: Value = serde_json::from_slice(frame.data_ref().unwrap()).unwrap();
+        let event = next_ndjson_frame(&mut body).await;
         assert_eq!(event, assignment);
     }
 }
@@ -271,22 +239,8 @@ async fn stored_profiles_reach_rest_and_ndjson_without_changing_the_launch() {
 #[cfg(feature = "docs")]
 #[tokio::test]
 async fn openapi_documents_required_nullable_profiles_and_strict_patch_fields() {
-    let response = crate::routes::router(crate::test_support::empty_state().await)
-        .oneshot(Request::get("/docs").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
-    let html = std::str::from_utf8(&bytes).unwrap();
-    let spec = html
-        .split_once("type=\"application/json\">")
-        .unwrap()
-        .1
-        .split_once("</script>")
-        .unwrap()
-        .0;
-    let document: Value = serde_json::from_str(spec).unwrap();
+    let document =
+        crate::test_support::openapi_document(crate::test_support::empty_state().await).await;
     let schemas = &document["components"]["schemas"];
     for name in [
         "TrackResponse",
@@ -359,15 +313,8 @@ async fn api_client_reads_and_saves_profiles_through_the_real_router() {
         AudioModsMode, AudioModsPatch, AudioModsProfile, AudioModsSettings,
     };
     let state = state_with(&[beatmap_set(1, "/client-mods.mp3")]).await;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let api =
-        osu_radio_client::ApiClient::new(format!("http://{}", listener.local_addr().unwrap()))
-            .unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, crate::routes::router(state))
-            .await
-            .unwrap();
-    });
+    let server = TestServer::start(state).await;
+    let api = &server.api;
     assert_eq!(
         api.audio_mods().await.unwrap(),
         AudioModsSettings::default()
@@ -410,7 +357,10 @@ async fn api_client_reads_and_saves_profiles_through_the_real_router() {
         .add_playlist_items(playlist.id, &[tracks[0].difficulties[0].beatmap_id])
         .await
         .unwrap();
-    assert_eq!(playlist.items[0].track().mods, Some(profile));
+    assert_eq!(
+        osu_radio_client::Track::from_playlist_item(&playlist.items[0]).mods,
+        Some(profile)
+    );
     api.append_queue(&[id]).await.unwrap();
     let entry = api.queue().await.unwrap().entries.remove(0);
     assert_eq!(
@@ -423,6 +373,5 @@ async fn api_client_reads_and_saves_profiles_through_the_real_router() {
         api.set_audio_mods(id, None).await.unwrap();
     }
     assert_eq!(api.search_tracks("").await.unwrap()[0].mods, None);
-    server.abort();
-    let _ = server.await;
+    server.shutdown().await;
 }

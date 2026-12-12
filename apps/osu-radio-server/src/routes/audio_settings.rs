@@ -4,45 +4,16 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use radio_services::{AudioSettings, AudioSettingsError};
-use serde::{Deserialize, Serialize};
+use radio_protocol::{AudioSettings, AudioSettingsPatch, VolumeRequest};
+use radio_services::AudioSettingsError;
 
-#[derive(Debug, Serialize)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) struct AudioSettingsResponse {
-    individual_volume_enabled: bool,
-    global_volume_percent: u8,
-}
-impl From<AudioSettings> for AudioSettingsResponse {
-    fn from(settings: AudioSettings) -> Self {
-        Self {
-            individual_volume_enabled: settings.individual_volume_enabled,
-            global_volume_percent: settings.global_volume_percent,
-        }
+const fn wire_audio_settings(settings: radio_services::AudioSettings) -> AudioSettings {
+    AudioSettings {
+        individual_volume_enabled: settings.individual_volume_enabled,
+        global_volume_percent: settings.global_volume_percent,
     }
 }
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) struct SettingsPatch {
-    #[serde(default, deserialize_with = "present")]
-    individual_volume_enabled: Option<bool>,
-    #[serde(default, deserialize_with = "present")]
-    #[cfg_attr(feature = "docs", schema(minimum = 0, maximum = 100))]
-    global_volume_percent: Option<i32>,
-}
-pub(super) fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
-    d: D,
-) -> Result<Option<T>, D::Error> {
-    T::deserialize(d).map(Some)
-}
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) struct VolumeRequest {
-    #[cfg_attr(feature = "docs", schema(minimum = 0, maximum = 100))]
-    volume_percent: i32,
-}
+
 fn percent(value: i32) -> Result<u8, ApiError> {
     u8::try_from(value)
         .ok()
@@ -59,18 +30,18 @@ fn settings_error(error: anyhow::Error) -> ApiError {
     }
 }
 #[cfg_attr(feature = "docs", utoipa::path(get, path = "/api/user-data/audio-settings", tag = "user-data",
-    responses((status = OK, body = AudioSettingsResponse), (status = INTERNAL_SERVER_ERROR))))]
-pub(crate) async fn get(
-    State(state): State<AppState>,
-) -> Result<Json<AudioSettingsResponse>, ApiError> {
-    Ok(Json(state.services().audio_settings().get().await?.into()))
+    responses((status = OK, body = AudioSettings), (status = INTERNAL_SERVER_ERROR))))]
+pub(crate) async fn get(State(state): State<AppState>) -> Result<Json<AudioSettings>, ApiError> {
+    Ok(Json(wire_audio_settings(
+        state.services().audio_settings().get().await?,
+    )))
 }
-#[cfg_attr(feature = "docs", utoipa::path(patch, path = "/api/user-data/audio-settings", tag = "user-data", request_body = SettingsPatch,
-    responses((status = OK, body = AudioSettingsResponse), (status = BAD_REQUEST), (status = INTERNAL_SERVER_ERROR))))]
+#[cfg_attr(feature = "docs", utoipa::path(patch, path = "/api/user-data/audio-settings", tag = "user-data", request_body = AudioSettingsPatch,
+    responses((status = OK, body = AudioSettings), (status = BAD_REQUEST), (status = INTERNAL_SERVER_ERROR))))]
 pub(crate) async fn patch(
     State(state): State<AppState>,
-    Json(body): Json<SettingsPatch>,
-) -> Result<Json<AudioSettingsResponse>, ApiError> {
+    Json(body): Json<AudioSettingsPatch>,
+) -> Result<Json<AudioSettings>, ApiError> {
     let settings = state
         .services()
         .audio_settings()
@@ -80,7 +51,7 @@ pub(crate) async fn patch(
         )
         .await
         .map_err(settings_error)?;
-    Ok(Json(settings.into()))
+    Ok(Json(wire_audio_settings(settings)))
 }
 #[cfg_attr(feature = "docs", utoipa::path(put, path = "/api/audio-sources/{id}/volume", tag = "user-data", params(("id" = i32, Path)), request_body = VolumeRequest,
     responses((status = NO_CONTENT), (status = BAD_REQUEST), (status = NOT_FOUND), (status = INTERNAL_SERVER_ERROR))))]
@@ -115,37 +86,8 @@ pub(crate) async fn delete_volume(
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
-    use crate::test_support::{beatmap_set, state_with};
-    use axum::{body::Body, http::Request};
+    use crate::test_support::{audio_ids, beatmap_set, json_request as request, state_with};
     use serde_json::{Value, json};
-    use tower::ServiceExt;
-
-    async fn request(
-        state: &AppState,
-        method: &str,
-        path: &str,
-        body: Value,
-    ) -> (StatusCode, Value) {
-        let response = crate::routes::router(state.clone())
-            .oneshot(
-                Request::builder()
-                    .method(method)
-                    .uri(path)
-                    .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        (
-            status,
-            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-        )
-    }
 
     #[tokio::test]
     async fn invalid_or_unknown_patch_fields_preserve_both_settings_and_the_track_override() {
@@ -160,13 +102,7 @@ mod tests {
             request(&state, "PATCH", path, json!({})).await,
             (StatusCode::OK, expected.clone())
         );
-        let id = state
-            .services()
-            .beatmap_sets()
-            .search_tracks("")
-            .await
-            .unwrap()[0]
-            .audio_source_id;
+        let id = audio_ids(&state).await[0];
         let volume_path = format!("/api/audio-sources/{id}/volume");
         assert_eq!(
             request(&state, "PUT", &volume_path, json!({"volume_percent": 23}))
@@ -212,22 +148,8 @@ mod tests {
     #[cfg(feature = "docs")]
     #[tokio::test]
     async fn served_document_contains_volume_routes_bounds_and_optional_fields() {
-        let response = crate::routes::router(crate::test_support::empty_state().await)
-            .oneshot(Request::get("/docs").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let html = std::str::from_utf8(&bytes).unwrap();
-        let spec = html
-            .split_once("type=\"application/json\">")
-            .unwrap()
-            .1
-            .split_once("</script>")
-            .unwrap()
-            .0;
-        let document: Value = serde_json::from_str(spec).unwrap();
+        let document =
+            crate::test_support::openapi_document(crate::test_support::empty_state().await).await;
         for (path, methods) in [
             ("/api/user-data/audio-settings", ["get", "patch"]),
             ("/api/audio-sources/{id}/volume", ["put", "delete"]),
@@ -264,13 +186,7 @@ mod tests {
         )
         .await;
         assert_eq!(settings["global_volume_percent"], 20);
-        let tracks = state
-            .services()
-            .beatmap_sets()
-            .search_tracks("")
-            .await
-            .unwrap();
-        let id = tracks[0].audio_source_id;
+        let id = audio_ids(&state).await[0];
         let volume_path = format!("/api/audio-sources/{id}/volume");
         assert_eq!(
             request(&state, "PUT", &volume_path, json!({"volume_percent":10}))

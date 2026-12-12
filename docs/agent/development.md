@@ -191,7 +191,7 @@ the selected HTTP dependencies use rustls, so no OpenSSL development package
 is needed.
 
 The locked checks cover core/scanner, SQLite repositories/services, CLI, server
-with API docs on/off, player, system media controls, and client library tests/Clippy with `mock` off/on.
+with API docs on/off, player, system media controls, and client library tests/Clippy.
 Tests run with `--test-threads=1` to avoid the documented process-fixture races.
 The test job additionally installs `dbus-daemon` (providing both dbus-daemon and
 dbus-run-session on Ubuntu 24.04) and explicitly runs the opt-in MPRIS protocol
@@ -204,10 +204,7 @@ It also runs `python3 -B -m unittest discover -s apps/osu-radio-qt/tests -p 'tes
 for asset-manifest consistency, visual/QML-lint tool orchestration and private
 Python HTTP fixture contracts. The HTTP cases bind ephemeral loopback ports,
 clear child application configuration and reap every child; other tool cases use
-mock processes/executable stubs. None requires Qt. The retained Python 3.14
-bytecode artifact is exercised separately when its magic matches the interpreter;
-other Python versions skip that execution case. It is not treated as identical
-to the current source fixture and is never rewritten by the check.
+mock processes/executable stubs. None requires Qt.
 Agent guides under `docs/agent/`, `docs/specs/*.md` and implementation plans and
 task cards under `docs/impl/` are versioned; other `docs/` files stay local and ignored.
 There is no automated repository-metadata or link check; verify changed links by hand.
@@ -238,7 +235,7 @@ Backend selection is a Cargo feature, not a runtime URL switch.
 | `OSU_LAZER_REALM_PARSER_BUILT_PATH` | Set by the build script and embedded with `env!`; this is generated build output, not the normal user override. | [Lazer process reader](../../crates/radio-scanner/src/lazer/scanner.rs) |
 | `DOTNET_CLI_HOME` | Used by the helper build when supplied; otherwise the build script uses `target/dotnet-home`. | [Build script](../../crates/radio-scanner/build.rs) |
 | `OSU_RADIO_SERVER_ADDRESS` | Standalone default is `127.0.0.1:3000`; the supervisor supplies `ServerOptions::address`, default `127.0.0.1:0`. | [Server config](../../apps/osu-radio-server/src/config.rs), [supervisor](../../crates/osu-radio-client/src/server.rs) |
-| `OSU_RADIO_SERVER_URL` | Qt connects to this existing HTTP(S) server instead of starting a child. No local server binary or database URL is needed. Empty/invalid values fail the connection. Gallery ignores it. | [AppBridge](../../apps/osu-radio-qt/src/app_bridge.rs), [session](../../crates/osu-radio-client/src/session.rs) |
+| `OSU_RADIO_SERVER_URL` | Qt connects to this existing HTTP(S) server instead of starting a child. No local server binary or database URL is needed. Empty/invalid values fail the connection. | [AppBridge](../../apps/osu-radio-qt/src/app_bridge.rs), [session](../../crates/osu-radio-client/src/session.rs) |
 | `OSU_RADIO_SERVER_BIN` | Server executable override after explicit `ServerOptions::binary`, before sibling and `PATH` lookup. | [Supervisor](../../crates/osu-radio-client/src/server.rs) |
 | `SQLITE_DATABASE_URL` / `POSTGRES_DATABASE_URL` | CLI requires its selected URL; PostgreSQL server also requires its URL. Linux and Windows SQLite servers default to `$XDG_DATA_HOME/osu-radio/osu-radio.db` (`$HOME/.local/share/osu-radio/osu-radio.db` for missing/empty/relative XDG) and `%LOCALAPPDATA%\osu-radio\osu-radio.db` respectively; an unusable Windows `LOCALAPPDATA` is a startup error. Explicit SQLite paths, URLs and `:memory:` retain priority; only the fallback creates parent directories. | [Server config](../../apps/osu-radio-server/src/config.rs) |
 | `OSU_RADIO_SKIP_DOTENV`, `.env` and working directory | Exactly `1` skips server dotenv loading; the Linux and Windows supervisor sets it on every child. Standalone defaults to searching cwd and ancestors. Missing files are allowed, process variables take priority, and other read/parse errors are fatal. `ServerOptions::working_directory` still controls cwd. | [Server config](../../apps/osu-radio-server/src/config.rs), [supervisor](../../crates/osu-radio-client/src/server.rs) |
@@ -294,11 +291,6 @@ stable-library or Windows compatibility.
 
 ## Verification matrix
 
-The [per-file coverage worklist](test-coverage.md) records the completed repository-wide
-file audit, focused assertions, scoped line-coverage snapshots and verification limits.
-Its measurement notes describe raw artifacts and feature/platform limits; observed
-line execution alone does not establish complete behavioral coverage.
-
 Choose the smallest row that covers the changed behavior. These are recommended
 commands; record exit status, failures, and skipped coverage in the task report.
 Do not treat a build as proof of window interactions, a real Realm import, or
@@ -308,6 +300,7 @@ playback.
 | --- | --- | --- |
 | Rust formatting | `cargo fmt --check` | Read-only formatting check. Use `cargo fmt` only when authorized to edit source. |
 | Core type behavior | `cargo test -p radio-core --locked` | [Core tests](../../crates/radio-core/src/lib.rs); no installation reads. |
+| Shared HTTP wire DTOs | `cargo test -p radio-protocol --locked` and `cargo test -p radio-protocol --features openapi --locked` | [Protocol tests](../../crates/radio-protocol/src/lib.rs); checks serde wire roundtrips and optional OpenAPI schema derivation. |
 | Discovery roots, filters, tiers | `cargo test -p radio-scanner --locked discovery::` | [Discovery tests](../../crates/radio-scanner/src/discovery/mod.rs), [known-path tests](../../crates/radio-scanner/src/discovery/known.rs), [pruning tests](../../crates/radio-scanner/src/discovery/sweep.rs) use explicit temporary roots. |
 | Lazer mapping or process handling | `cargo test -p radio-scanner --locked lazer::` | [Parser and fake-helper tests](../../crates/radio-scanner/src/lazer/tests.rs); helper-process tests are Unix-only and do not validate real Realm data. |
 | Stable binary layouts, mapping, dispatch and media | `cargo test -p radio-scanner --locked stable::` | [Stable fixtures](../../crates/radio-scanner/src/stable/tests.rs): legacy/current boundaries, malformed input, grouping/IDs, BPM, custom paths and artwork. Wine mapping tests are Linux-only; real-library and Windows validation remain separate. |
@@ -315,10 +308,10 @@ playback.
 | C# helper source | `dotnet build tools/osu-lazer-realm-parser/osu-lazer-realm-parser.csproj --configuration Release --nologo`; `cargo test -p radio-scanner --locked -- real_ --test-threads=1` | Rust drives the real helper against temporary minimal/rich Realm fixtures: metadata/media references, collection validation, read-only bytes, CLI errors and schema output. No separate C# test project or C# line instrumentation exists; see [fixture details](../../tools/osu-lazer-realm-parser/README.md). |
 | CLI wiring | `cargo test -p osu-radio-cli --locked` and `cargo clippy -p osu-radio-cli --all-targets --locked` | Unit checks plus [actual-CLI subprocess tests](../../apps/osu-radio-cli/tests/commands.rs): scoped discovery, text/JSON previews, marker selection, exit codes, isolated dotenv, SQLite replacement/reset and source preservation. Synthetic stable sources and private databases; no real-library or PostgreSQL runtime acceptance. |
 | Local audio engine | `cargo test -p osu-radio-player --locked` | MP3 CBR/VBR, Ogg/Vorbis and WAV decoding/seek with controlled mixer consumption, plus tempo/pitch frequency, duration, live-edit and EOF-tail signal tests (needs the [Signalsmith build prerequisites](#signalsmith-native-build)); no physical device and no listening judgment. |
-| Adjustable speed and pitch (DT/HT/NC) | Rows for database, server (docs on/off), client (`mock` off/on), player, media-controls and Qt, then the opt-in probes below | Profiles, wire shape, gate/parameters, time scale and popup have layer tests. The real-server probe covers storage → HTTP → worker parameters across restart/reimport with a **fake engine**; sound quality, native F1/D/E, live drag and Windows need manual acceptance. |
-| Persisted individual/global volume | Repository/service checks on SQLite/PostgreSQL, both server router variants, client mock off/on and Qt offscreen/lint | Verify defaults, upgrade/reimport, shared audio, A/B selection, debounce/retry/stale replies, volume before play and shutdown flush. Physical output and Linux/Windows slider checks remain manual. |
-| Persisted playback queue and assignment protocol | Repository/service tests on each backend, server tests with and without `docs`, client tests with and without `mock`, Qt tests and QML lint below | Use disposable databases; verify recovery, duplicates, stale callbacks/downloads, reconnect and current metadata outside search. Physical output and Windows remain separate. |
-| Shuffle and repeat modes (queue, wire, client, Qt, MPRIS/SMTC) | Rows for database (SQLite and PostgreSQL), services (both), server (docs on/off), client (`mock` off/on), media-controls and Qt offscreen/lint, then the two opt-in queue probes and the Linux protocol harness below | Shuffle/unshuffle, repeat transitions, history suppression, persistence/downgrade, wire fields, Player VM commands and Previous rule, Qt buttons and MPRIS properties have layer tests; the real-server probes add HTTP → fake engine → restart. Physical sound, desktop `playerctl`, native widgets and everything on Windows (including SMTC, which has not even been compiled on Linux) are manual. |
+| Adjustable speed and pitch (DT/HT/NC) | Rows for database, server (docs on/off), client, player, media-controls and Qt (`--features smoke-probes`), then the opt-in probes below | Profiles, wire shape, gate/parameters, time scale and popup have layer tests. The real-server probe covers storage → HTTP → worker parameters across restart/reimport with a **fake engine**; sound quality, native F1/D/E, live drag and Windows need manual acceptance. |
+| Persisted individual/global volume | Repository/service checks on SQLite/PostgreSQL, both server router variants, client and Qt offscreen/lint | Verify defaults, upgrade/reimport, shared audio, A/B selection, debounce/retry/stale replies, volume before play and shutdown flush. Physical output and Linux/Windows slider checks remain manual. |
+| Persisted playback queue and assignment protocol | Repository/service tests on each backend, server tests with and without `docs`, client tests, Qt tests (`--features smoke-probes` for `launch_smoke`) and QML lint below | Use disposable databases; verify recovery, duplicates, stale callbacks/downloads, reconnect and current metadata outside search. Physical output and Windows remain separate. |
+| Shuffle and repeat modes (queue, wire, client, Qt, MPRIS/SMTC) | Rows for database (SQLite and PostgreSQL), services (both), server (docs on/off), client, media-controls and Qt offscreen/lint, then the two opt-in queue probes and the Linux protocol harness below | Shuffle/unshuffle, repeat transitions, history suppression, persistence/downgrade, wire fields, Player VM commands and Previous rule, Qt buttons and MPRIS properties have layer tests; the real-server probes add HTTP → fake engine → restart. Physical sound, desktop `playerctl`, native widgets and everything on Windows (including SMTC, which has not even been compiled on Linux) are manual. |
 | Queue integration with the real embedded server | Build SQLite server, then run the two opt-in queue probes below | Private SQLite/WAV/NDJSON fixtures; Qt on pause and client with a fake engine. No physical output or native desktop acceptance. |
 | Client formatting, state, readiness parsing | `cargo test -p osu-radio-client --lib --locked` | [Client tests](../../crates/osu-radio-client/src/lib.rs), [Track tests](../../crates/osu-radio-client/src/view_models/track.rs), [readiness tests](../../crates/osu-radio-client/src/server.rs) and controller tests; process fixtures are isolated. |
 | Server changes, default docs | `cargo clippy -p osu-radio-server --all-targets --locked` | Compiles the documentation-enabled router; does not launch the server. |
@@ -335,8 +328,8 @@ own directories and never open the configured application database. The fake Rea
 producer is scoped to each child server; a real helper is unnecessary for these probes.
 
 ```sh
-cargo build -p osu-radio-server -p osu-radio-qt --locked
-cargo test -p osu-radio-qt --locked --test launch_smoke real_backend_queue_survives_restart_and_preserves_exact_entry_actions -- --ignored
+cargo build -p osu-radio-server --locked
+cargo test -p osu-radio-qt --features smoke-probes --locked --test launch_smoke real_backend_queue_survives_restart_and_preserves_exact_entry_actions -- --ignored
 cargo test -p osu-radio-client --lib --locked real_server_queue_and_fake_engine_preserve_launches_across_edits_and_reimport -- --ignored
 cargo test -p osu-radio-client --lib --locked real_server_modes -- --ignored
 ```
@@ -469,14 +462,12 @@ conversion and controller notification separately, excluding rendering/media.
 The original mapper is retained only in the benchmark to measure the initial
 client behavior (before it retained all difficulties).
 
-`controller_http_timings` measures HTTP through controller completion, with and
-without 200 ms debounce. Set `RADIO_SEARCH_BENCH_BINARY` to the saved server,
-`RADIO_SEARCH_BENCH_WORKDIR` to a private working directory, explicitly set
-`SQLITE_DATABASE_URL` to the disposable backup (Linux children skip `.env`), and
-`RADIO_SEARCH_BENCH_COMPACT=0` for the original endpoint or `1` for the new endpoint.
-Unset inherited `POSTGRES_DATABASE_URL` and verify the explicit SQLite URL before running it.
-The compact case exercises the actual controller task; the original case replays
-the old request/mapper into the same controller. Child startup, GUI painting,
+`controller_http_timings` measures `/api/tracks` HTTP through controller
+completion, with and without 200 ms debounce. Set `RADIO_SEARCH_BENCH_BINARY`
+to the saved server, `RADIO_SEARCH_BENCH_WORKDIR` to a private working
+directory, and explicitly set `SQLITE_DATABASE_URL` to the disposable backup
+(Linux children skip `.env`). Unset inherited `POSTGRES_DATABASE_URL` and
+verify the explicit SQLite URL before running it. Child startup, GUI painting,
 media fetching and source import are excluded. Do not run other CPU-intensive
 checks concurrently with measurements. Report medians/variability, not CI thresholds.
 
@@ -504,58 +495,43 @@ The ignored [embedded-server test](../../crates/osu-radio-client/tests/embedded_
 also launches a real server and exercises database-backed requests. It is not a
 replacement for the isolated readiness parser tests; it clears inherited app configuration in a subprocess and creates its own temporary HOME/XDG or LOCALAPPDATA SQLite database (explicit private URL on other platforms), and requires a built SQLite server. Run with `env -u SQLITE_DATABASE_URL -u POSTGRES_DATABASE_URL cargo test -p osu-radio-client --test embedded_server --locked -- --ignored`. It covers registration, duplicates, label clearing, enabled edits, deletion, media route registration, remote ownership with a missing local binary, restart persistence and (Linux, Windows) ignored valid/malformed/unreadable `.env` in cwd and its parent.
 
-## Component gallery
+## Manual desktop acceptance matrix
 
-```sh
-cargo run -p osu-radio-qt --locked -- --component-gallery
-```
+The former offline component gallery (`--component-gallery`) and client `mock`
+feature have been removed. `--help` prints the launch syntax without opening a
+window. Headless automated verification uses the [Qt matrix](#qt-frontend).
 
-This launch mode is chosen before constructing the normal app or Tokio runtime.
-It needs no server binary, `.env`, database or osu! installation; examples and
-state live in memory. `--help` prints the launch syntax without opening a window.
-
-Headless verification uses the [Qt matrix](#qt-frontend): client tests with
-`mock` off/on, serial Qt probes, generated-import QML lint and scoped Clippy.
-The offline gallery never reads native preferences or starts a server.
-
-The user runs and visually checks the GUI. Suggested manual matrix (not an
+The user runs and visually checks the live GUI. Suggested manual matrix (not an
 executed result):
 
 - Resize at 1024×640, 1440×952, 1920×1080 and 2560×1440; repeat at 100%, 150%
   and 200% display scaling. Check scroll access, text clipping, covers and 90px song rows.
-- Inspect all four button variants, 24px icons/16px window glyphs, Poppins weights
+- Inspect button variants, 24px icons/16px window glyphs, Poppins weights
   and fallback text. Hover, press and keyboard-focus every control.
   Buttons, tabs, window controls, menu options and switches must not show a focus
   outline, but Tab navigation and keyboard activation must still work. Song
   outlines and the white input-container focus outline must remain.
-- Edit empty/filled fields, inspect native placeholders, toggle switches, select
-  tabs and cycle each filter tag through all three states.
-- Check white selected-tab backgrounds with dark labels/icons in both the gallery
-  and Songs/Settings navigation. Focus fields/searches by mouse and keyboard: one
-  white outline must surround the input container. Verify a white blinking caret
-  before typing, while editing, and after clearing; blur/disable must hide the
-  empty caret, and the placeholder must remain visible when empty.
-- Scroll in both directions through the gallery, song list, settings, long menus
-  and modal at 100%, 150% and 200% scaling. Qt doubles the platform's default wheel line count;
+- Check white selected-tab backgrounds with dark labels/icons in Songs/Playlists/Settings
+  navigation. Focus fields/searches by mouse and keyboard: one white outline must
+  surround the input container. Verify a white blinking caret before typing, while
+  editing, and after clearing; blur/disable must hide the empty caret, and the
+  placeholder must remain visible when empty.
+- Scroll in both directions through the song list, playlists, settings, long menus
+  and modals at 100%, 150% and 200% scaling. Qt doubles the platform's default wheel line count;
   test fractional/touchpad motion, Shift/horizontal scrolling, nested routing and
   both scroll bounds. The toolkit combines wheel/touchpad deltas, so both change.
-- Search the playlist menu (including no results), scroll long/wrapped names,
+- Search menus/playlists (including no results), scroll long/wrapped names,
   use arrows and Home/End then Enter; dismiss with Escape and outside press.
   Check focus returns to the menu trigger.
-- Open the modal with keyboard and mouse. Tab/Shift+Tab must stay inside;
+- Open modals with keyboard and mouse. Tab/Shift+Tab must stay inside;
   background controls must not respond. Test close icon, Escape and backdrop,
-  then confirm focus returns to Create playlist. Resize while the dialog is open.
+  then confirm focus returns to the opener. Resize while the dialog is open.
   Check 24px panel padding/content gaps, preserved outer clearance and access to
   the bottom of long content.
-- Toggle Disable demo controls: the counter, fields, switches, tags, tabs and menus
-  must stop responding. The disable switch itself must remain usable.
-  Text/icons must remain white with a single 40% fade; light-filled controls and
-  selected tabs retain dark foregrounds. Nested fields must not fade repeatedly.
-- Inspect Regular/Thick/Thin over the colour bands: background is blurred,
-  text/icons are sharp. Check the same colours on Songs, Settings and the player.
+- Inspect translucent surfaces, blur and rounded masks over artwork on Songs,
+  Playlists, Settings, Queue and the player.
 - In an authorized normal-app environment, check Refresh/Retry, folder menu and
-  native picker, Songs/Settings navigation and custom window controls. The gallery
-  does not exercise these backend/window integrations.
+  native picker, Songs/Playlists/Settings navigation and custom window controls.
 
 ## Troubleshooting and limits
 
@@ -628,13 +604,11 @@ execution are unverified.
 
 ```sh
 cargo run -p osu-radio-qt --locked
-cargo run -p osu-radio-qt --locked -- --component-gallery
 cargo run -p osu-radio-qt --locked -- --help
 ```
 
 Default launch is live: first build `osu-radio-server` and supply the selected
-database URL in the environment or a loadable `.env`. `--component-gallery` is offline and requires
-no server, `.env`, database or osu! installation. `--help` and argument errors are handled before GUI initialization.
+database URL in the environment or a loadable `.env`. `--help` and argument errors are handled before GUI initialization.
 
 For a trusted LAN, start the standalone server on its host with the usual database
 configuration. TCP port 3000 must be reachable from the client. Example on Linux:
@@ -665,34 +639,39 @@ Recommended automated checks:
 
 ```sh
 cargo test -p osu-radio-client --lib --locked
-cargo test -p osu-radio-client --features mock --lib --locked
 cargo test -p osu-radio-qt --locked -- --test-threads=1
+cargo test -p osu-radio-qt --features smoke-probes --test launch_smoke --locked -- --test-threads=1
 python3 -B -m unittest discover -s apps/osu-radio-qt/tests -p 'test_*.py' -v
 cargo build -p osu-radio-qt --locked
-cargo clippy -p osu-radio-client --all-targets --locked -- -D warnings
-cargo clippy -p osu-radio-client --features mock -p osu-radio-qt --all-targets --locked -- -D warnings
+cargo clippy -p osu-radio-client -p osu-radio-qt --all-targets --locked -- -D warnings
+cargo clippy -p osu-radio-qt --features smoke-probes --all-targets --locked -- -D warnings
 cargo fmt -p osu-radio-client -p osu-radio-qt --check
 ```
 
-The Qt integration test launches both roots using the offscreen/software backend
+`apps/osu-radio-qt` smoke probes (`OSU_RADIO_QT_SMOKE_TEST`,
+`OSU_RADIO_QT_PROBE_CASE`, `tests/launch_smoke.rs`, and embedded probe QML) are
+gated behind the opt-in Cargo feature `smoke-probes` and are off by default in
+production builds. `cargo test -p osu-radio-qt --locked` runs the unit tests;
+pass `--features smoke-probes --test launch_smoke` to compile and run the
+offscreen Qt integration suite.
+
+The `launch_smoke` integration test launches `Main.qml` using the offscreen/software backend
 from temporary working directories. A deterministic executable fixture exercises
 the real Session subprocess and HTTP path, including failed startup/retry,
 independent list errors, media notifications, ID selections, shrinking/empty
-refreshes and child cleanup. Gallery mode uses no backend. The bundled
+refreshes and child cleanup. The bundled
 [test probe](../../apps/osu-radio-qt/tests/AdapterProbe.qml) exits only after
 explicit assertions complete, with a native watchdog and outer process timeout.
 Settings checks activate its navigation tab, return through Songs and Playlists,
 retain the selected track and independent queries, and exercise the existing audio
-and folder retry controls. The gallery checks that Settings remains disabled.
-The `offline_controls`, `offline_menus`, `offline_window_bar` and
-`offline_composed_panels` integration tests use the same
-gallery root with an unavailable server path and private settings directory.
-They exercise the real component types with QtTest keyboard/pointer input,
-including disabled/busy/preparing controls, menu navigation/value roles, modal
-close policies, focus restoration, queue delegate registration/removal and
-marker/item identities. A window double checks all eight resize flags and
-window-control routing without invoking the desktop window manager. Run them with
-`cargo test -p osu-radio-qt --test launch_smoke --locked -- offline_ --test-threads=1`.
+and folder retry controls.
+The `offline_` integration tests instantiate the real component types under
+`Main.qml` with an unavailable server path and private settings directory.
+They exercise keyboard/pointer input via QtTest, including disabled/busy/preparing
+controls, menu navigation/value roles, modal close policies, focus restoration,
+mods popup, progress drag cancellation and window-bar routing without invoking
+the desktop window manager. Run them with
+`cargo test -p osu-radio-qt --features smoke-probes --test launch_smoke --locked -- offline_ --test-threads=1`.
 These property/input assertions do not establish GPU blur/masking or desktop
 window-manager behavior.
 The `settings_search_filters_visible_labels_and_preserves_layout_and_state`
@@ -704,7 +683,7 @@ search never sends a library search query or creates/deletes backend data. It
 also checks About's exact release version, MIT and project URL, metadata binding,
 section/field filtering and empty-state recovery; clicking the external URL in
 an installed desktop session belongs to release T06. Run it alone with
-`cargo test -p osu-radio-qt --locked --test launch_smoke settings_search_filters_visible_labels_and_preserves_layout_and_state`.
+`cargo test -p osu-radio-qt --features smoke-probes --locked --test launch_smoke settings_search_filters_visible_labels_and_preserves_layout_and_state`.
 The [media controller tests](../../crates/osu-radio-client/src/controller.rs)
 cover replacement of visible demand, canceled HTTP, selected/queue demand,
 independent cover and duration completion, stale/repeated acknowledgments and
@@ -717,7 +696,8 @@ continuity and unchanged queue delegates. The
 selected-cover/duration requests and stationary cache-refill loops. Native
 [cache/model checks](../../apps/osu-radio-qt/src/native_tests.h) verify the byte
 budget, protected cover, installation versions and stale epochs separately.
-`OSU_RADIO_QT_SMOKE_TEST=1` is an internal test hook; do not set it interactively.
+`OSU_RADIO_QT_SMOKE_TEST=1` and `OSU_RADIO_QT_PROBE_CASE` are internal test hooks
+compiled only when `--features smoke-probes` is enabled; do not set them interactively.
 Test roots stay hidden until the probe configures their screen and geometry.
 `OSU_RADIO_QT_PROBE_SCREEN`, `OSU_RADIO_QT_PROBE_WIDTH` and
 `OSU_RADIO_QT_PROBE_HEIGHT` affect only this test launch. Screen-targeted desktop
@@ -729,9 +709,9 @@ Help/error paths run with an invalid platform plugin to verify no GUI initializa
 The Unix fixture requires Python 3; keyboard/backdrop probes also require the QtTest QML module. For real SQLite backend coverage:
 
 ```sh
-cargo build -p osu-radio-server -p osu-radio-qt --locked
-cargo test -p osu-radio-qt --locked --test launch_smoke real_backend_uses_a_disposable_database -- --ignored
-cargo test -p osu-radio-qt --locked --test launch_smoke real_backend_playlists_use_a_disposable_database -- --ignored
+cargo build -p osu-radio-server --locked
+cargo test -p osu-radio-qt --features smoke-probes --locked --test launch_smoke real_backend_uses_a_disposable_database -- --ignored
+cargo test -p osu-radio-qt --features smoke-probes --locked --test launch_smoke real_backend_playlists_use_a_disposable_database -- --ignored
 ```
 
 These tests remove inherited database URL variables and use temporary `.env`
@@ -748,7 +728,7 @@ source tree in a temporary import directory, then lints every app/probe QML file
 File-discovery or linter errors fail the script; discovery failure cannot produce
 a successful lint of an empty file list. Temporary imports are cleaned on failure.
 It requires Bash, Python 3 and ripgrep. Generated QObject type information is
-necessary for `Store.qml`; linting only source paths cannot resolve `MockBridge`.
+necessary to resolve CXX-Qt QML types (`AppBridge` and its domain view-model adapters).
 
 Queue-panel verification executed on Linux on 2026-10-01: SQLite and disposable
 PostgreSQL service contracts passed, including ordered/duplicate pending entries,
@@ -785,15 +765,17 @@ requests. Selected artwork preceded the delayed duration, and navigation fetched
 the selected cover/duration once. These are synthetic Linux checks; the user's
 real library, physical audio and Windows remain separate validation.
 
-The user performs desktop visual/input checks: the existing gallery matrix above
-applies to Qt too, with 1024×640 through 2560×1440 and 100/150/200% scaling.
+The user performs desktop visual/input checks using the manual matrix above
+(1024×640 through 2560×1440 and 100/150/200% scaling).
 Check crop/cover changes, typography, blur, scrolling, keyboard navigation,
 menu and modal focus restoration/trapping, disabled controls and native window
 move/resize/minimize/maximize/close. The automated software smoke tests cannot
 establish these results, physical playback or Windows compatibility.
 
-For an explicitly authorized visual audit, the [window-local visual probe](../../apps/osu-radio-qt/tests/VisualProbe.qml) can
-save Songs/Settings/player, playlist/editor/menu/modal and gallery screenshots:
+For an explicitly authorized visual audit, first build Qt with
+`cargo build -p osu-radio-qt --features smoke-probes --locked`, then run the
+[window-local visual probe](../../apps/osu-radio-qt/tests/VisualProbe.qml) to
+save Songs/Settings/player and playlist/editor/menu/modal screenshots:
 
 ```sh
 python3 apps/osu-radio-qt/scripts/visual-audit.py /tmp/osu-radio-visual
@@ -868,12 +850,12 @@ PostgreSQL execution and real installation imports require separate validation.
 
 Playback uses the client-owned worker and Rodio 0.22.2 with `playback`, `mp3`, `vorbis` and `wav`.
 Linux builds need the native audio development libraries required by CPAL/ALSA.
-Device initialization occurs on the first playing assignment; galleries and normal
-startup do not require an output device. The versioned queue migration preserves
+Device initialization occurs on the first playing assignment; normal
+startup does not require an output device. The versioned queue migration preserves
 the existing library. Server startup restores queue position on pause; no reset is needed.
 
-Run the player tests, client tests with and without `mock`, server tests with and
-without `docs`, and both frontend checks listed above. Scope Clippy to these five
+Run the player tests, client tests, server tests with and
+without `docs`, and the Qt checks listed above. Scope Clippy to these
 packages, testing the docs-disabled server separately. Never select all database
 features together. Audio tests must consume decoded data with a controlled mixer,
 not open the machine's physical device. HTTP tests use disposable sources and
@@ -933,10 +915,11 @@ Queue-list UI, shuffle and repeat were not added; the gallery remains offline.
 ## Playlist verification
 
 Run the SQLite/PostgreSQL repository and service contracts separately, both
-server router configurations, client tests with `mock` off/on, the Qt suites and
-the disposable real-backend playlist probe above. Follow the existing backend
-matrix for scoped Clippy; include `osu-radio-qt` and generated-import QML lint.
-Never point these contracts at the configured application database.
+server router configurations, client tests, the Qt suites (`--features smoke-probes`
+for `launch_smoke`) and the disposable real-backend playlist probe above. Follow
+the existing backend matrix for scoped Clippy; include `osu-radio-qt` and
+generated-import QML lint. Never point these contracts at the configured
+application database.
 
 [`Repository tests`](../../crates/radio-db/src/tests/playlists.rs) cover upgrading
 an existing library/queue without reset and cascade boundaries.
@@ -947,8 +930,7 @@ than 500 items, same-audio difficulties, queue replacement/snapshot semantics,
 selected start and stale playback callbacks. Both routers exercise the
 [`HTTP contract`](../../apps/osu-radio-server/src/routes/playlists/tests.rs).
 Client and Qt tests additionally cover stale view responses, independent
-selection, item-specific pause/resume, retained retry choices and offline gallery
-actions.
+selection, item-specific pause/resume and retained retry choices.
 
 Manual acceptance remains separate: create/edit/remove playlists through desktop
 input, add only chosen difficulties, switch between library and playlist, select
@@ -984,8 +966,7 @@ crop, JPEG EXIF orientation, invalid/oversized input and separate cache versions
 
 Manual acceptance also covers native image choice, replacing/resetting covers,
 application restart after deleting the source image, keyboard traversal and
-1024×640 through 2560×1440 at 100/150/200% scaling. Compare the gallery's list
-and detail screens with the supplied designs; offscreen software checks establish
+1024×640 through 2560×1440 at 100/150/200% scaling. Offscreen software checks establish
 neither desktop/GPU rendering nor Windows behavior.
 
 Executed on Linux on 2026-10-01 for the separate Playlists tab and covers:
@@ -1007,7 +988,7 @@ still appears during compilation.
 ## Sorting and listening-history verification
 
 Use the repository/backend and Qt matrices above: SQLite and fresh disposable
-PostgreSQL separately, server `docs` on/off, client `mock` on/off, Qt offscreen
+PostgreSQL separately, server `docs` on/off, client, Qt offscreen (`--features smoke-probes`)
 and disposable real-backend probes, scoped Clippy, QML lint,
 formatting and guide-link checks. The
 [repository history checks](../../crates/radio-db/src/tests/listening_history.rs)
@@ -1049,7 +1030,7 @@ The folder-selection change adds isolated tests in
 [route tests](../../apps/osu-radio-server/src/routes/folder_selection_tests.rs),
 and the [Qt probe](../../apps/osu-radio-qt/tests/AdapterProbe.qml). They use explicit
 discovery roots, temporary source files/databases, and an isolated fixture process.
-The Qt gallery remains offline. No application database is used for these checks.
+No application database is used for these checks.
 
 Manual acceptance remains separate: check live GPU scene blur, native chooser and
 browser launch, long real installation paths, desktop input/scaling and Windows.
@@ -1091,9 +1072,9 @@ were therefore not verified; icon origins are recorded in
 
 ## Unicode name preferences verification
 
-Use the existing SQLite/PostgreSQL, server `docs` on/off, client `mock` on/off,
-Qt offscreen/lint and scoped Clippy matrix above. The
-[client preference tests](../../crates/osu-radio-client/src/view_models/preferences/tests.rs)
+Use the existing SQLite/PostgreSQL, server `docs` on/off, client,
+Qt offscreen/lint (`--features smoke-probes` for `launch_smoke`) and scoped Clippy matrix above. The
+[client preference tests](../../crates/osu-radio-client/src/view_models/sorting/tests.rs)
 cover all four title/artist combinations, whitespace fallback, retained suffixes,
 late responses, display sorting, pending playlist captions and unchanged media.
 [Playlist contracts](../../crates/radio-db/src/tests/playlists.rs) and
@@ -1101,8 +1082,7 @@ late responses, display sorting, pending playlist captions and unchanged media.
 Unicode migration/backfill, source removal/return, snapshot refresh and rollback.
 The [Qt probe](../../apps/osu-radio-qt/tests/launch_smoke.rs) isolates Linux native
 settings with temporary `XDG_CONFIG_HOME`: two launches, changed-key writes,
-rapid toggles, Space activation, reconnect and read/write errors. The gallery
-remains memory-only.
+rapid toggles, Space activation, reconnect and read/write errors.
 
 Executed on Linux on 2026-10-03: SQLite repository/service suites passed (5/12;
 two service benchmarks ignored), and PostgreSQL suites passed (4/1) on separate
@@ -1126,7 +1106,7 @@ cannot recover Unicode names until a matching source is imported again.
 ## osu! collection import verification
 
 Use the scoped scanner, SQLite/PostgreSQL, server `docs` on/off, CLI,
-client `mock` on/off and serial Qt matrices above. All collection fixtures
+client and serial Qt matrices above. All collection fixtures
 and persistence checks use temporary sources and databases. The
 [stable binary fixtures](../../crates/radio-scanner/src/stable/tests.rs)
 exercise empty/duplicate/Unicode names, missing maps, repeated MD5 and corrupt
@@ -1181,10 +1161,10 @@ Run the scoped integrated regression after client, native adapters and Qt change
 ```sh
 cargo test -p osu-radio-media-controls --locked
 cargo test -p osu-radio-client --lib --locked
-cargo test -p osu-radio-client --features mock --lib --locked
 cargo test -p osu-radio-qt --locked -- --test-threads=1
-cargo clippy -p osu-radio-media-controls -p osu-radio-client --all-targets --locked -- -D warnings
-cargo clippy -p osu-radio-client --features mock -p osu-radio-qt --all-targets --locked -- -D warnings
+cargo test -p osu-radio-qt --features smoke-probes --test launch_smoke --locked -- --test-threads=1
+cargo clippy -p osu-radio-media-controls -p osu-radio-client -p osu-radio-qt --all-targets --locked -- -D warnings
+cargo clippy -p osu-radio-qt --features smoke-probes --all-targets --locked -- -D warnings
 cargo fmt --check
 git diff --check
 ```
@@ -1196,7 +1176,7 @@ capability/status rules, current volume persistence, shared artwork demand/Qt
 acknowledgements and terminal native failure without retry. They do not exercise
 desktop controls or a physical output device. New QML bindings were not introduced;
 generated-import QML lint is required when QML changes, not for these Rust/native
-lifecycle changes alone. Retain serial gallery/main/embedded-asset probes.
+lifecycle changes alone. Retain serial `smoke-probes` main/embedded-asset probes.
 
 On Linux, run the real opt-in protocol suite separately (also wired into
 [Linux CI](../../.github/workflows/linux-ci.yml)):
@@ -1217,7 +1197,7 @@ On Windows, run both real-HWND harnesses and the native Qt lifecycle smoke:
 
 ```powershell
 cargo test -p osu-radio-media-controls --locked -- --ignored --nocapture --test-threads=1
-cargo test -p osu-radio-qt --test launch_smoke --locked native_system_media_detaches_before_hwnd_destruction_on_all_exit_paths -- --ignored --exact --test-threads=1 --nocapture
+cargo test -p osu-radio-qt --features smoke-probes --test launch_smoke --locked native_system_media_detaches_before_hwnd_destruction_on_all_exit_paths -- --ignored --exact --test-threads=1 --nocapture
 ```
 
 The [HWND harness](../../crates/osu-radio-media-controls/tests/windows/native.rs)
@@ -1253,8 +1233,8 @@ and `offline_menus_and_modals_preserve_value_roles_focus_and_dismissal_rules`:
 both finish QML assertions then exit with access violation `0xc0000005`. T06
 reproduced those exits using the preserved pre-feature release executable. Keep
 the suite red and report these failures; no ignore or crash-code acceptance was
-added. Exact executed results are in the [T07 report](../impl/system-media-controls/T07.md#отчёт-о-выполнении)
-and [specification evidence](../specs/system-media-controls.md#состояние-и-свидетельства).
+added. Exact executed results are in the
+[specification evidence](../specs/system-media-controls.md#состояние-и-свидетельства).
 
 Native acceptance still requires a desktop panel/MPRIS client, real media keys
 and physical audio on each OS: play A, select B in library/playlist, pause/resume
@@ -1269,11 +1249,12 @@ Windows execution.
 
 ## Discord RPC verification
 
-Use `cargo test -p osu-radio-client --lib --locked` and the same command with
-`--features mock`, `cargo test -p osu-radio-player --locked`, serial
-`cargo test -p osu-radio-qt --locked -- --test-threads=1`, generated-import
-`scripts/lint-qml.sh` under the Qt app, and scoped all-target Clippy for the
-client (mock off/on) and Qt, with `--locked -- -D warnings`. Run
+Use `cargo test -p osu-radio-client --lib --locked`,
+`cargo test -p osu-radio-player --locked`, serial
+`cargo test -p osu-radio-qt --locked -- --test-threads=1` and
+`cargo test -p osu-radio-qt --features smoke-probes --test launch_smoke --locked -- --test-threads=1`,
+generated-import `scripts/lint-qml.sh` under the Qt app, and scoped all-target Clippy for the
+client and Qt (with and without `--features smoke-probes`), with `--locked -- -D warnings`. Run
 `cargo fmt --check`. None of the RPC mocks require Discord, a database or audio
 hardware. The [real Unix IPC worker tests](../../crates/osu-radio-client/src/discord/tests/ipc.rs)
 also run in the client library suite: they bind isolated temporary sockets without
@@ -1287,7 +1268,7 @@ The Qt `discord_preference_persists_searches_and_toggles_without_discord_or_serv
 probe uses isolated native settings and an intentionally unavailable server.
 
 If a Windows GNU cross toolchain is installed, additionally run
-`cargo check -p osu-radio-client --features mock --target x86_64-pc-windows-gnu --locked`.
+`cargo check -p osu-radio-client --target x86_64-pc-windows-gnu --locked`.
 This compiles Windows IPC code but does not execute it or validate the Windows Qt
 app. Native Discord/compatible-client, physical audio and sandbox acceptance
 are listed in [the frontend guide](frontend.md#discord-rich-presence).

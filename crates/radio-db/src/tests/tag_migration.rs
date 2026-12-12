@@ -1,8 +1,5 @@
 use super::*;
-use sea_orm::{
-    Statement,
-    sea_query::{Alias, ExprTrait, Query},
-};
+use sea_orm::sea_query::{Alias, ExprTrait, Query};
 use sea_orm_migration::{MigratorTrait, SchemaManager};
 use sha2::{Digest, Sha256};
 
@@ -11,12 +8,7 @@ pub(super) async fn contracts(database: &Database, url: &str) {
     crate::migrations::Migrator::up(&database.connection, Some(3))
         .await
         .unwrap();
-    let installation = database
-        .osu_installations()
-        .register(&marker("tags-upgrade"), None)
-        .await
-        .unwrap()
-        .into_installation();
+    let installation = register_installation(database, "tags-upgrade").await;
     let mut first = metadata("Shared title");
     first.tags = Some("  Rock\tjapanese\nÄPFEL ЁЖ İSTANBUL ".into());
     first.user_tags = vec![
@@ -38,11 +30,7 @@ pub(super) async fn contracts(database: &Database, url: &str) {
         vec![&first_hash, &second_hash, &first_hash],
         vec![&second_hash],
     ] {
-        let set = database
-            .beatmap_sets()
-            .insert(installation.id, &imported[0])
-            .await
-            .unwrap();
+        let set = insert_legacy_set(database, installation.id, &imported[0]).await;
         set_ids.push(set.id);
         for hash in hashes {
             old_maps.push(
@@ -249,18 +237,9 @@ async fn collision_rolls_back(database: &Database) {
         .unwrap();
     let original = metadata("Original");
     let old_hash = insert_old(database, &original).await;
-    let installation = database
-        .osu_installations()
-        .register(&marker("failed-tag-migration"), None)
-        .await
-        .unwrap()
-        .into_installation();
+    let installation = register_installation(database, "failed-tag-migration").await;
     let imported = snapshot("Original", "/audio/old.mp3");
-    let set = database
-        .beatmap_sets()
-        .insert(installation.id, &imported[0])
-        .await
-        .unwrap();
+    let set = insert_legacy_set(database, installation.id, &imported[0]).await;
     let old_map = insert_legacy_beatmap(
         database,
         set.id,
@@ -285,10 +264,19 @@ async fn collision_rolls_back(database: &Database) {
         .unwrap();
     let error = database.migrate().await.unwrap_err();
     assert!(format!("{error:#}").contains("collision"), "{error:#}");
-    let preserved = database.connection.query_one_raw(Statement::from_string(database.connection.get_database_backend(),
-        format!("SELECT id,difficulty_name,bpm,hash,beatmap_set_id,metadata_hash,audio_source_id,background_path FROM beatmaps WHERE id = {}", old_map.id))).await.unwrap().unwrap();
+    let preserved = query_one(
+        database,
+        &format!(
+            "SELECT id,difficulty_name,bpm,hash,beatmap_set_id,metadata_hash,audio_source_id,background_path FROM beatmaps WHERE id = {}",
+            old_map.id
+        ),
+    )
+    .await;
     assert_eq!(
         crate::model::Beatmap {
+            stars: None,
+            status: None,
+            osu_last_played_at_ms: None,
             id: preserved.try_get("", "id").unwrap(),
             difficulty_name: preserved.try_get("", "difficulty_name").unwrap(),
             bpm: preserved.try_get("", "bpm").unwrap(),
@@ -316,21 +304,8 @@ async fn collision_rolls_back(database: &Database) {
             .await
             .unwrap()
     );
-    assert_eq!(
-        crate::migrations::Migrator::get_applied_migrations(&database.connection)
-            .await
-            .unwrap()
-            .len(),
-        3
-    );
-    let rows = database
-        .connection
-        .query_all_raw(Statement::from_string(
-            database.connection.get_database_backend(),
-            "SELECT hash, title FROM beatmap_metadata",
-        ))
-        .await
-        .unwrap();
+    assert_eq!(applied_migration_count(database).await, 3);
+    let rows = query_all(database, "SELECT hash, title FROM beatmap_metadata").await;
     assert_eq!(rows.len(), 2);
     assert!(
         rows.iter()

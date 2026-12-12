@@ -2,7 +2,7 @@ use anyhow::{Context, Result, ensure};
 use radio_db::{Database, Transaction};
 use std::{collections::HashSet, error::Error, fmt};
 
-use crate::{LibraryTrack, ListeningHistoryService, PlaylistItem};
+use crate::{LibraryTrack, ListeningHistoryService, PlaylistItem, SourceMeta};
 pub use radio_db::model::{
     PlaybackMode, QueueAvailability, QueueEntry, QueueEntryId, QueueLaunchSource,
     QueuePlaylistSource, QueueState, RepeatMode,
@@ -214,17 +214,12 @@ impl QueueService<'_> {
         {
             let start = next_index(&state);
             let mode = state.mode;
-            let playable = transaction
-                .audio_sources()
-                .playable_ids(&state.audio_source_ids())
-                .await?;
+            let playable = playable_ids_in(transaction, &state).await?;
             state.waiting_for_check = false;
             forward(&mut state, start, mode, &playable)?;
         }
         if state != original {
-            trim_history(&mut state);
-            bump_revision(&mut state)?;
-            transaction.queue().save(&state).await?;
+            save_state(transaction, &mut state).await?;
         }
         Ok(())
     }
@@ -242,14 +237,9 @@ impl QueueService<'_> {
             assign_keys(&state, &mut entries, false)?;
             state.entries.extend(entries);
             state.reindex();
-            trim_history(&mut state);
-            bump_revision(&mut state)?;
-            transaction.queue().save(&state).await?;
+            save_state(transaction, &mut state).await?;
         }
-        let playable = transaction
-            .audio_sources()
-            .playable_ids(&state.audio_source_ids())
-            .await?;
+        let playable = playable_ids_in(transaction, &state).await?;
         assignment(transaction, &state, &playable).await
     }
 
@@ -292,10 +282,7 @@ impl QueueService<'_> {
             }
         }
         state.reindex();
-        let playable = transaction
-            .audio_sources()
-            .playable_ids(&state.audio_source_ids())
-            .await?;
+        let playable = playable_ids_in(transaction, &state).await?;
         let launch_at = match (state.shuffle, explicit_start) {
             (true, true) => start.map(|_| boundary),
             (true, false) => state
@@ -318,9 +305,7 @@ impl QueueService<'_> {
             state.mode = PlaybackMode::Stopped;
             invalidate(&mut state)?;
         }
-        trim_history(&mut state);
-        bump_revision(&mut state)?;
-        transaction.queue().save(&state).await?;
+        save_state(transaction, &mut state).await?;
         assignment(transaction, &state, &playable).await
     }
 
@@ -336,22 +321,17 @@ impl QueueService<'_> {
             .iter()
             .filter_map(|e| e.audio_source.clone())
             .collect::<Vec<_>>();
-        let dates = ListeningHistoryService::for_sources_in(&transaction, &sources).await?;
-        let volumes = crate::AudioSettingsService::for_sources_in(&transaction, &sources).await?;
-        let mods = crate::AudioModsService::for_sources_in(&transaction, &sources).await?;
+        let meta = SourceMeta::load(&transaction, &sources).await?;
         let entries = state
             .entries
             .into_iter()
             .map(|entry| {
-                let key = entry
-                    .audio_source
-                    .as_ref()
-                    .map(|s| (s.kind().to_owned(), s.location().to_owned()));
+                let key = entry.audio_source.as_ref().map(SourceMeta::key);
                 QueueSnapshotEntry {
                     entry,
-                    last_played_at_ms: key.as_ref().and_then(|key| dates.get(key).copied()),
-                    volume_percent: key.as_ref().and_then(|key| volumes.get(key).copied()),
-                    mods: key.as_ref().and_then(|key| mods.get(key).copied()),
+                    last_played_at_ms: key.as_ref().and_then(|key| meta.dates.get(key).copied()),
+                    volume_percent: key.as_ref().and_then(|key| meta.volumes.get(key).copied()),
+                    mods: key.as_ref().and_then(|key| meta.mods.get(key).copied()),
                 }
             })
             .collect();
@@ -374,10 +354,7 @@ impl QueueService<'_> {
     pub async fn upcoming(&self) -> Result<(QueueState, Vec<LibraryTrack>)> {
         let transaction = self.database.begin_read().await?;
         let state = transaction.queue().get().await?;
-        let playable = transaction
-            .audio_sources()
-            .playable_ids(&state.audio_source_ids())
-            .await?;
+        let playable = playable_ids_in(&transaction, &state).await?;
         let mut tracks = Vec::new();
         for entry in state.entries.iter().skip(next_index(&state)) {
             if entry_playable(entry, &playable)
@@ -386,7 +363,11 @@ impl QueueService<'_> {
                 tracks.push(track_for_entry(&transaction, entry, id).await?);
             }
         }
-        crate::AudioModsService::fill_tracks(&transaction, &mut tracks).await?;
+        let ids: Vec<_> = tracks.iter().map(|t| t.audio_source_id).collect();
+        let profiles = transaction.audio_mods().for_audio_sources(&ids).await?;
+        for track in &mut tracks {
+            track.mods = profiles.get(&track.audio_source_id).copied();
+        }
         transaction.commit().await?;
         Ok((state, tracks))
     }
@@ -398,10 +379,7 @@ impl QueueService<'_> {
     pub async fn playback(&self) -> Result<PlaybackAssignment> {
         let transaction = self.database.begin_read().await?;
         let state = transaction.queue().get().await?;
-        let playable = transaction
-            .audio_sources()
-            .playable_ids(&state.audio_source_ids())
-            .await?;
+        let playable = playable_ids_in(&transaction, &state).await?;
         let result = assignment(&transaction, &state, &playable).await?;
         transaction.commit().await?;
         Ok(result)
@@ -523,10 +501,7 @@ impl QueueService<'_> {
                 assign_keys(&state, &mut entries, placement == QueuePlacement::Next)?;
                 state.entries.splice(index..index, entries);
                 state.reindex();
-                playable = transaction
-                    .audio_sources()
-                    .playable_ids(&state.audio_source_ids())
-                    .await?;
+                playable = playable_ids_in(&transaction, &state).await?;
             }
             Change::PlayEntry(id) => {
                 let index = entry_index(&state, id)?;
@@ -659,17 +634,29 @@ impl QueueService<'_> {
                 }
             }
         }
-        if state != original || history_changed || recovering {
+        if recovering {
             trim_history(&mut state);
         }
         if state != original || history_changed {
-            bump_revision(&mut state)?;
-            transaction.queue().save(&state).await?;
+            save_state(&transaction, &mut state).await?;
         }
         let result = assignment(&transaction, &state, &playable).await?;
         transaction.commit().await?;
         Ok(result)
     }
+}
+
+async fn playable_ids_in(transaction: &Transaction, state: &QueueState) -> Result<HashSet<i32>> {
+    transaction
+        .audio_sources()
+        .playable_ids(&state.audio_source_ids())
+        .await
+}
+
+async fn save_state(transaction: &Transaction, state: &mut QueueState) -> Result<()> {
+    trim_history(state);
+    bump_revision(state)?;
+    transaction.queue().save(state).await
 }
 
 fn entry_index(state: &QueueState, id: QueueEntryId) -> Result<usize> {
@@ -978,22 +965,11 @@ async fn assignment(
             .map(|s| &s.source)
             .or_else(|| entry.and_then(|e| e.audio_source.as_ref()))
     {
-        let key = (source.kind().to_owned(), source.location().to_owned());
-        track.last_played_at_ms =
-            ListeningHistoryService::for_sources_in(transaction, std::slice::from_ref(source))
-                .await?
-                .get(&key)
-                .copied();
-        track.volume_percent =
-            crate::AudioSettingsService::for_sources_in(transaction, std::slice::from_ref(source))
-                .await?
-                .get(&key)
-                .copied();
-        track.mods =
-            crate::AudioModsService::for_sources_in(transaction, std::slice::from_ref(source))
-                .await?
-                .get(&key)
-                .copied();
+        let key = SourceMeta::key(source);
+        let meta = SourceMeta::load(transaction, std::slice::from_ref(source)).await?;
+        track.last_played_at_ms = meta.dates.get(&key).copied();
+        track.volume_percent = meta.volumes.get(&key).copied();
+        track.mods = meta.mods.get(&key).copied();
     }
     Ok(PlaybackAssignment {
         current_entry_id: state.current_entry_id,
@@ -1022,11 +998,7 @@ async fn assignment(
         can_previous: state
             .entries
             .iter()
-            .take(
-                state
-                    .current_index()
-                    .map_or(state.history_len, |i| i.saturating_add(1)),
-            )
+            .take(next_index(state))
             .any(|e| entry_playable(e, playable)),
     })
 }
@@ -1113,18 +1085,7 @@ async fn track_in(transaction: &Transaction, id: i32) -> Result<LibraryTrack> {
     )
     .into_iter()
     .next()
-    .unwrap_or(LibraryTrack {
-        audio_source_id: id,
-        last_played_at_ms: None,
-        volume_percent: None,
-        mods: None,
-        title: None,
-        title_unicode: None,
-        artist: None,
-        artist_unicode: None,
-        cover_beatmap_id: None,
-        difficulties: Vec::new(),
-    }))
+    .unwrap_or_else(|| LibraryTrack::empty(id)))
 }
 
 async fn new_entry(
@@ -1167,10 +1128,6 @@ async fn new_entry(
 }
 fn track_from_entry(entry: &QueueEntry, audio_source_id: i32) -> LibraryTrack {
     LibraryTrack {
-        audio_source_id,
-        last_played_at_ms: None,
-        volume_percent: None,
-        mods: None,
         title: entry.title.clone(),
         title_unicode: entry.title_unicode.clone(),
         artist: entry.artist.clone(),
@@ -1180,6 +1137,7 @@ fn track_from_entry(entry: &QueueEntry, audio_source_id: i32) -> LibraryTrack {
             .beatmap_id
             .zip(entry.beatmap_set_id)
             .map(|(beatmap_id, beatmap_set_id)| crate::TrackDifficulty {
+                osu_last_played_at_ms: None,
                 beatmap_id,
                 beatmap_set_id,
                 beatmap_set_online_id: None,
@@ -1188,6 +1146,7 @@ fn track_from_entry(entry: &QueueEntry, audio_source_id: i32) -> LibraryTrack {
             })
             .into_iter()
             .collect(),
+        ..LibraryTrack::empty(audio_source_id)
     }
 }
 

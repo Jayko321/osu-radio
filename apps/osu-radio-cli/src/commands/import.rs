@@ -8,19 +8,16 @@ use serde_json::{Value, json};
 use crate::{
     commands::helpers::{
         beatmap_count, import_error, marker_to_json, print_json, print_table, select_marker,
-        source_name,
     },
     consts::IMPORT_TABLE_WIDTHS,
     types::ImportArgs,
 };
 
 pub(crate) async fn import(args: ImportArgs) -> Result<()> {
-    let marker = select_marker(&args.filters, args.index, args.marker.as_deref()).await?;
-
-    let beatmap_sets = match radio_scanner::get_beatmap_sets(marker.clone()).await {
-        Ok(beatmap_sets) => beatmap_sets,
-        Err(error) => return Err(import_error(&marker, error)),
-    };
+    let marker = select_marker(&args.selection).await?;
+    let beatmap_sets = radio_scanner::get_beatmap_sets(marker.clone())
+        .await
+        .map_err(|error| import_error(&marker, error))?;
 
     if args.json {
         print_import_json(&marker, &beatmap_sets, args.limit)?;
@@ -37,11 +34,11 @@ fn print_import_table(
     limit: usize,
     verbose: bool,
 ) {
+    let total_beatmaps = beatmap_count(beatmap_sets);
     println!(
-        "Imported {} beatmap set(s) and {} beatmap(s) from {} marker `{}`.",
+        "Imported {} beatmap set(s) and {total_beatmaps} beatmap(s) from {} marker `{}`.",
         beatmap_sets.len(),
-        beatmap_count(beatmap_sets),
-        source_name(marker.kind),
+        marker.kind.as_str(),
         marker.marker_path.display()
     );
 
@@ -62,13 +59,10 @@ fn print_import_table(
         .map(|(index, (beatmap_set, beatmap))| {
             vec![
                 index.saturating_add(1).to_string(),
-                source_name(beatmap_set.source).to_string(),
-                beatmap_artist(beatmap),
-                beatmap_title(beatmap),
-                beatmap
-                    .difficulty_name
-                    .clone()
-                    .unwrap_or_else(|| "-".to_string()),
+                beatmap_set.source.as_str().to_string(),
+                beatmap_artist(beatmap).to_owned(),
+                beatmap_title(beatmap).to_owned(),
+                beatmap.difficulty_name.as_deref().unwrap_or("-").to_owned(),
                 beatmap_bpm(beatmap),
                 audio_status(beatmap_set, beatmap).to_string(),
             ]
@@ -89,10 +83,9 @@ fn print_import_table(
         IMPORT_TABLE_WIDTHS,
     );
 
-    if beatmap_count(beatmap_sets) > limit {
+    if total_beatmaps > limit {
         println!(
-            "Showing first {limit} of {} beatmap(s). Use `--limit` to show more.",
-            beatmap_count(beatmap_sets)
+            "Showing first {limit} of {total_beatmaps} beatmap(s). Use `--limit` to show more."
         );
     }
 
@@ -108,6 +101,7 @@ fn print_import_json(
     beatmap_sets: &[ImportedBeatmapSet],
     limit: usize,
 ) -> Result<()> {
+    let total_beatmaps = beatmap_count(beatmap_sets);
     let mut remaining = limit;
     let shown = beatmap_sets
         .iter()
@@ -121,15 +115,15 @@ fn print_import_json(
     print_json(&json!({
         "marker": marker_to_json(0, marker),
         "total_beatmap_sets": beatmap_sets.len(),
-        "total_beatmaps": beatmap_count(beatmap_sets),
-        "shown_beatmaps": limit.min(beatmap_count(beatmap_sets)),
+        "total_beatmaps": total_beatmaps,
+        "shown_beatmaps": limit.min(total_beatmaps),
         "beatmap_sets": shown,
     }))
 }
 
 fn beatmap_set_to_json(beatmap_set: &ImportedBeatmapSet, beatmap_limit: usize) -> Value {
     json!({
-        "source": source_name(beatmap_set.source),
+        "source": beatmap_set.source.as_str(),
         "online_id": beatmap_set.online_id,
         "hash": beatmap_set.hash,
         "files": beatmap_set.files.iter().map(|usage| json!({
@@ -169,27 +163,30 @@ fn beatmap_to_json(beatmap_set: &ImportedBeatmapSet, beatmap: &ImportedBeatmap) 
     })
 }
 
-fn beatmap_artist(beatmap: &ImportedBeatmap) -> String {
+fn beatmap_artist(beatmap: &ImportedBeatmap) -> &str {
     beatmap
         .metadata
         .as_ref()
         .and_then(|metadata| {
             metadata
                 .artist_unicode
-                .as_ref()
-                .or(metadata.artist.as_ref())
+                .as_deref()
+                .or(metadata.artist.as_deref())
         })
-        .cloned()
-        .unwrap_or_else(|| "-".to_string())
+        .unwrap_or("-")
 }
 
-fn beatmap_title(beatmap: &ImportedBeatmap) -> String {
+fn beatmap_title(beatmap: &ImportedBeatmap) -> &str {
     beatmap
         .metadata
         .as_ref()
-        .and_then(|metadata| metadata.title_unicode.as_ref().or(metadata.title.as_ref()))
-        .cloned()
-        .unwrap_or_else(|| "-".to_string())
+        .and_then(|metadata| {
+            metadata
+                .title_unicode
+                .as_deref()
+                .or(metadata.title.as_deref())
+        })
+        .unwrap_or("-")
 }
 
 fn beatmap_bpm(beatmap: &ImportedBeatmap) -> String {
@@ -224,6 +221,9 @@ mod tests {
 
     fn fixture() -> (ImportedBeatmapSet, ImportedBeatmap) {
         let beatmap = ImportedBeatmap {
+            stars: None,
+            status: None,
+            osu_last_played_at_ms: None,
             md5_hash: None,
             difficulty_name: Some("Hard".into()),
             bpm: Some(123.45),
@@ -247,6 +247,8 @@ mod tests {
             }),
         };
         let set = ImportedBeatmapSet {
+            ranked_at_ms: None,
+            submitted_at_ms: None,
             source: OsuKind::Stable,
             online_id: Some(123),
             hash: Some("set-hash".into()),

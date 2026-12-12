@@ -92,7 +92,7 @@ async fn connected() -> (Controller, HttpFixture) {
     state.player.assignment = Some(assignment);
     let mut current = track(1);
     current.duration = Some(Duration::from_secs(60));
-    state.player.current_track = Some(current);
+    crate::controller::tests::set_current_track(&mut state, current);
     state.player.playback = Playback {
         current_entry_id: Some(QueueEntryId::new(1).unwrap()),
         current_audio_id: Some(1),
@@ -191,13 +191,7 @@ async fn offscreen_current_artwork_uses_one_http_pipeline_without_a_qt_ack() {
     state.set_visible_media(Vec::new());
     state.playlists.view.visible = true;
     state.playlists.view.active_id = Some(7);
-    let mut duplicate = track(1);
-    duplicate.cover_beatmap_id = Some(999);
-    state.playlists.tracks = vec![crate::view_models::PlaylistTrack {
-        item_id: 31,
-        track: duplicate,
-    }];
-    assert_eq!(state.track(1).unwrap().cover_beatmap_id, Some(999));
+    assert_eq!(state.track(1).unwrap().cover_beatmap_id, Some(101));
     assert!(!state.upcoming.open);
     let updates = capture_updates(&mut state);
     let backend = attach(&mut state);
@@ -236,8 +230,7 @@ async fn offscreen_current_artwork_uses_one_http_pipeline_without_a_qt_ack() {
     assert_eq!(
         state
             .player
-            .selected_track
-            .as_ref()
+            .selected_track(&state.tracks)
             .unwrap()
             .audio_source_id,
         2
@@ -362,7 +355,7 @@ async fn late_artwork_rejects_changed_audio_token_entry_cover_and_generation() {
                     .as_mut()
                     .unwrap()
                     .current_audio_source_id = Some(3);
-                state.player.current_track = Some(track(3));
+                crate::controller::tests::set_current_track(&mut state, track(3));
             }
             "token" => state.player.assignment.as_mut().unwrap().playback_token += 1,
             "entry" => {
@@ -370,12 +363,7 @@ async fn late_artwork_rejects_changed_audio_token_entry_cover_and_generation() {
                     Some(QueueEntryId::new(2).unwrap());
             }
             "cover" => {
-                state
-                    .player
-                    .current_track
-                    .as_mut()
-                    .unwrap()
-                    .cover_beatmap_id = Some(777);
+                state.tracks.get_mut_for_test(1).unwrap().cover_beatmap_id = Some(777);
             }
             "generation" => state.advance_media(false),
             _ => panic!("unknown artwork transition: {changed}"),
@@ -394,7 +382,7 @@ async fn late_artwork_rejects_changed_audio_token_entry_cover_and_generation() {
             "{changed}"
         );
         state.start_media();
-        let current_id = state.player.current_track.as_ref().unwrap().audio_source_id;
+        let current_id = state.player.current_audio_id.unwrap();
         let current = state
             .media
             .jobs
@@ -427,8 +415,7 @@ async fn late_artwork_rejects_changed_audio_token_entry_cover_and_generation() {
             artwork.key.cover_id,
             state
                 .player
-                .current_track
-                .as_ref()
+                .current_track(&state.tracks)
                 .unwrap()
                 .cover_beatmap_id
                 .unwrap()
@@ -531,22 +518,12 @@ async fn missing_empty_or_failed_current_artwork_keeps_metadata_and_transport() 
                 .is_some()
         );
         state.player.assignment.as_mut().unwrap().playback_token += 1;
-        state
-            .player
-            .current_track
-            .as_mut()
-            .unwrap()
-            .cover_beatmap_id = None;
+        state.tracks.get_mut_for_test(1).unwrap().cover_beatmap_id = None;
         state.publish_system_media();
         assert!(backend.snapshots.borrow().artwork.is_none());
         state.start_media();
         assert!(state.media.jobs.is_empty());
-        state
-            .player
-            .current_track
-            .as_mut()
-            .unwrap()
-            .cover_beatmap_id = Some(303);
+        state.tracks.get_mut_for_test(1).unwrap().cover_beatmap_id = Some(303);
         state.start_media();
         let ticket = state.media.jobs.values().next().unwrap().ticket;
         if http_failure {
@@ -774,7 +751,7 @@ async fn unconfirmed_worker_and_empty_queue_have_safe_status_and_commands() {
     assignment.current_audio_source_id = None;
     assignment.can_next = false;
     assignment.can_previous = false;
-    state.player.current_track = None;
+    state.player.current_audio_id = None;
     let empty = state.system_media_snapshot();
     assert!(empty.launch.is_none() && empty.metadata.is_none() && empty.duration.is_none());
     assert!(!empty.capabilities.play && !empty.capabilities.pause && !empty.capabilities.stop);
@@ -799,7 +776,7 @@ async fn unconfirmed_worker_and_empty_queue_have_safe_status_and_commands() {
 #[tokio::test]
 async fn metadata_uses_source_fields_and_new_launch_clears_old_position_and_duration() {
     let (mut state, _http) = connected().await;
-    let current = state.player.current_track.as_mut().unwrap();
+    let current = state.tracks.get_mut_for_test(1).unwrap();
     current.title_original = Some("Title".into());
     current.title_unicode = Some("曲".into());
     current.artist_original = Some(" ".into());
@@ -821,7 +798,7 @@ async fn metadata_uses_source_fields_and_new_launch_clears_old_position_and_dura
     assert_eq!(metadata.title.as_deref(), Some("曲"));
     assert_eq!(metadata.artist, None);
     assert_eq!(state.player.assignment.as_ref().unwrap().playback_token, 5);
-    let current = state.player.current_track.as_mut().unwrap();
+    let current = state.tracks.get_mut_for_test(1).unwrap();
     current.title_unicode = Some(" ".into());
     assert_eq!(
         state
@@ -832,13 +809,13 @@ async fn metadata_uses_source_fields_and_new_launch_clears_old_position_and_dura
             .as_deref(),
         Some("Title")
     );
-    let current = state.player.current_track.as_mut().unwrap();
+    let current = state.tracks.get_mut_for_test(1).unwrap();
     current.title_original = None;
     assert_eq!(state.system_media_snapshot().metadata.unwrap().title, None);
     state.player.assignment.as_mut().unwrap().current_entry_id =
         Some(QueueEntryId::new(2).unwrap());
     state.player.assignment.as_mut().unwrap().playback_token = 6;
-    state.player.current_track = Some(track(1));
+    crate::controller::tests::set_current_track(&mut state, track(1));
     let next = state.system_media_snapshot();
     assert_eq!(next.status, PlaybackStatus::Stopped);
     assert_eq!(next.position, Duration::ZERO);
@@ -854,7 +831,11 @@ async fn system_volume_edits_current_audio_and_uses_existing_save_lane() {
     state.set_individual_volume(true);
     state.system_media_event(Event::SetVolume(0.17));
     assert_eq!(
-        state.player.current_track.as_ref().unwrap().volume_percent,
+        state
+            .player
+            .current_track(&state.tracks)
+            .unwrap()
+            .volume_percent,
         Some(17)
     );
     assert_eq!(state.settings.volume.overrides.get(&1), Some(&Some(17)));
@@ -862,11 +843,11 @@ async fn system_volume_edits_current_audio_and_uses_existing_save_lane() {
     // The GUI guard still rejects a gesture for A while B is selected.
     state.set_track_volume(1, Some(99));
     assert_eq!(state.settings.volume.overrides.get(&1), Some(&Some(17)));
-    let pending = state.settings.volume.pending.len();
+    let pending = state.settings.volume.saves.pending.len();
     for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01, 1.01] {
         state.system_media_event(Event::SetVolume(invalid));
     }
-    assert_eq!(state.settings.volume.pending.len(), pending);
+    assert_eq!(state.settings.volume.saves.pending.len(), pending);
     assert_eq!(state.settings.volume.overrides.get(&1), Some(&Some(17)));
     state.set_individual_volume(false);
     state.system_media_event(Event::SetVolume(0.4));
@@ -1350,6 +1331,7 @@ async fn previous_stays_available_on_the_first_entry_while_a_local_restart_appli
         state
             .player
             .presentation(
+                None,
                 None,
                 false,
                 true,

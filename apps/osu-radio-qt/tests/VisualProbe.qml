@@ -6,13 +6,11 @@ QtObject {
     id: probe
     // qmllint disable unqualified
     readonly property var window: probeWindow
-    readonly property bool gallery: probeGallery
     readonly property string screenshotPath: probeScreenshotPath
     readonly property string testCase: probeCase
     readonly property string coverPath: probeCoverPath
     // qmllint enable unqualified
-    readonly property var bridge: gallery || !window ? null : window.appBridge
-    readonly property var mock: gallery && window ? window.galleryStore.bridge : null
+    readonly property var bridge: window ? window.appBridge : null
     readonly property TestCase input: TestCase { parent: probe.window ? probe.window.contentItem : null; when: false }
     property int stage: 0
     property int scrollStep: 0
@@ -188,103 +186,6 @@ QtObject {
         console.info("Visual probe finished:", issues, "issues", window.width, window.height);
         window.close();
         Qt.exit(issues > 0 ? 1 : 0);
-    }
-    function galleryStep(): void {
-        const scroll = find(window.contentItem, "galleryScroll");
-        const pane = find(window.contentItem, "demoPlaylistPane");
-        switch (stage) {
-        case 0:
-            shot("gallery-top");
-            if (window.screen.name.length === 0) {
-                // Offscreen has its own cursor; desktop probes leave the user's cursor alone.
-                const button = find(window.contentItem, "songsTabButton");
-                button.forceActiveFocus();
-                input.mouseMove(button, button.width / 2, button.height / 2, 0);
-                check(button.hovered && button.activeFocus, "button hover and keyboard focus");
-                shot("gallery-hover-focus");
-            }
-            input.mouseWheel(scroll.contentItem, 100, 100, 0, -120, Qt.NoButton, Qt.NoModifier, 0);
-            stage = 1; break;
-        case 1:
-            if (scrollStep === 0) check(scroll.contentItem.contentY > 0, "gallery wheel scrolls downward");
-            scroll.contentItem.contentY = Math.max(0, scroll.contentItem.contentHeight - scroll.contentItem.height) * (++scrollStep / 4);
-            stage = 2; break;
-        case 2:
-            shot("gallery-scroll-" + scrollStep);
-            if (scrollStep === 1) {
-                mock.dispatch("selectTab", "2"); mock.dispatch("toggleTag", ""); mock.dispatch("cycleFilter", "");
-                shot("gallery-included");
-                mock.dispatch("cycleFilter", ""); shot("gallery-excluded");
-            }
-            stage = scrollStep < 4 ? 1 : 3; break;
-        case 3:
-            window.selectedTab = 1; stage = 4; break;
-        case 4:
-            pane.createRequested(); pane.nameEdited("Длинное название плейлиста / 日本語 " + "long ".repeat(12)); pane.coverRequested(); stage = 5; break;
-        case 5:
-            shot("playlist-editor");
-            check(find(pane, "playlistEditorName").activeFocus, "editor initially focuses name");
-            pane.saveRequested(); stage = 6; break;
-        case 6:
-            shot("playlists");
-            const list = find(pane, "playlistList");
-            opener = list.itemAtIndex(1);
-            if (!opener) return;
-            opener.forceActiveFocus(); input.keyClick(Qt.Key_F10, Qt.ShiftModifier, 0); stage = 61; break;
-        case 61: {
-            const menu = find(opener, "playlistActionsMenu");
-            if (!menu.opened) return;
-            check(menu.currentIndex === 1 && menu.itemAt(1).activeFocus, "empty playlist menu focuses enabled Edit action");
-            shot("playlist-actions");
-            input.keyClick(Qt.Key_Escape, Qt.NoModifier, 0); stage = 62; break;
-        }
-        case 62:
-            check(opener.activeFocus, "playlist actions menu restores card focus");
-            pane.selectRequested(1); stage = 7; break;
-        case 7:
-            if (!pane.tracksList.itemAtIndex(0)) return;
-            shot("playlist-detail");
-            opener = pane.tracksList.itemAtIndex(0);
-            opener.forceActiveFocus();
-            input.keyClick(Qt.Key_F10, Qt.ShiftModifier, 0);
-            stage = 8; break;
-        case 8: {
-            const menu = find(opener, "playlistItemMenu");
-            if (!menu.opened) return;
-            shot("playlist-context");
-            check(contained(menu.contentItem, window.activeFocusItem), "track menu focus");
-            const origin = menu.contentItem.mapToItem(window.contentItem, 0, 0);
-            const cardOrigin = opener.mapToItem(window.contentItem, 0, 0);
-            check(Math.abs(origin.x - cardOrigin.x) < 20, "keyboard menu is anchored to its track");
-            input.keyClick(Qt.Key_Escape, Qt.NoModifier, 0); stage = 9; break;
-        }
-        case 9:
-            check(opener.activeFocus, "track menu restores focus");
-            mock.dispatch("playlistAddOpen", ""); stage = 10; break;
-        case 10: {
-            const dialog = find(window.contentItem, "demoPlaylistsDialog");
-            if (!dialog.opened) return;
-            shot("add-difficulties");
-            for (let i = 0; i < 12; ++i) {
-                input.keyClick(Qt.Key_Tab, Qt.NoModifier, 0);
-                check(contained(dialog.contentItem, window.activeFocusItem), "add modal Tab focus");
-            }
-            input.keyClick(Qt.Key_Escape, Qt.NoModifier, 0); stage = 11; break;
-        }
-        case 11:
-            window.selectedTab = 0;
-            find(window.contentItem, "openFolderModal").clicked(); stage = 12; break;
-        case 12: {
-            const dialog = find(window.contentItem, "folderSelectionDialog");
-            if (!dialog.opened) return;
-            shot("folders");
-            input.keyClick(Qt.Key_Escape, Qt.NoModifier, 0); stage = 13; break;
-        }
-        case 13:
-            mock.dispatch("galleryDisabled", "true"); scroll.contentItem.contentY = 0; stage = 14; break;
-        case 14:
-            shot("gallery-disabled"); finish(); break;
-        }
     }
     function liveStep(): void {
         const pane = find(window.contentItem, "playlistsPane");
@@ -580,7 +481,7 @@ QtObject {
             if (probe.testCase === "visual-flicker") probe.flickerStep();
             else if (probe.testCase === "visual-queue") probe.queueStep();
             else if (probe.testCase.startsWith("native")) probe.nativeStep();
-            else if (probe.gallery) probe.galleryStep(); else probe.liveStep();
+            else probe.liveStep();
             if (!probe.passed) restart();
         }
     }

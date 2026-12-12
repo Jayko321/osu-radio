@@ -1,9 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use radio_core::import_types::BeatmapMetadata as ImportedMetadata;
-use sea_orm::{
-    EntityTrait, IntoActiveModel, QueryFilter, QuerySelect, QueryTrait,
-    sea_query::{Expr, ExprTrait, OnConflict},
-};
+use sea_orm::{EntityTrait, IntoActiveModel, sea_query::OnConflict};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -38,23 +35,12 @@ impl BeatmapMetadataRepository<'_> {
     }
 
     pub async fn cleanup(&self) -> Result<()> {
-        beatmap_metadata::Entity::delete_many()
-            .filter(
-                Expr::exists(
-                    beatmap::Entity::find()
-                        .select_only()
-                        .column(beatmap::Column::MetadataHash)
-                        .filter(
-                            Expr::col((beatmap::Entity, beatmap::Column::MetadataHash))
-                                .equals((beatmap_metadata::Entity, beatmap_metadata::Column::Hash)),
-                        )
-                        .into_query(),
-                )
-                .not(),
-            )
-            .exec(&self.connection)
-            .await?;
-        Ok(())
+        super::delete_unreferenced::<beatmap_metadata::Entity, beatmap::Entity>(
+            &self.connection,
+            beatmap_metadata::Column::Hash,
+            beatmap::Column::MetadataHash,
+        )
+        .await
     }
 
     pub async fn get(&self, hash: &str) -> Result<Option<BeatmapMetadata>> {
@@ -71,22 +57,17 @@ impl BeatmapMetadataRepository<'_> {
             title_unicode: imported.title_unicode.clone(),
             artist: imported.artist.clone(),
             artist_unicode: imported.artist_unicode.clone(),
-            search_title: imported.title.as_deref().unwrap_or_default().to_lowercase(),
-            search_title_unicode: imported
-                .title_unicode
-                .as_deref()
-                .unwrap_or_default()
-                .to_lowercase(),
-            search_artist: imported
-                .artist
-                .as_deref()
-                .unwrap_or_default()
-                .to_lowercase(),
-            search_artist_unicode: imported
-                .artist_unicode
-                .as_deref()
-                .unwrap_or_default()
-                .to_lowercase(),
+            search_title: super::normalize_search(imported.title.as_deref()),
+            search_title_unicode: super::normalize_search(imported.title_unicode.as_deref()),
+            search_artist: super::normalize_search(imported.artist.as_deref()),
+            search_artist_unicode: super::normalize_search(imported.artist_unicode.as_deref()),
+            search_mapper: super::normalize_search(
+                imported
+                    .author
+                    .as_ref()
+                    .and_then(|author| author.username.as_deref()),
+            ),
+            search_source: super::normalize_search(imported.source.as_deref()),
             author: imported.author.as_ref().map(|author| {
                 serde_json::json!({
                     "online_id": author.online_id,
@@ -186,10 +167,6 @@ mod tests {
         assert_eq!(
             metadata_hash(&fixture()).unwrap(),
             "6f78a79388cb66be88bcc349805c754c495332623b3905ef190b8bcfaff41211"
-        );
-        assert_eq!(
-            metadata_hash(&fixture()).unwrap(),
-            metadata_hash(&fixture()).unwrap()
         );
     }
 

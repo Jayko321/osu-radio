@@ -12,7 +12,8 @@ use crate::{
 };
 
 pub(crate) async fn scan(args: ScanArgs) -> Result<()> {
-    let options = discovery_options(&args.filters, args.depth.into(), scan_limit(&args))?;
+    let limit = if args.first { Some(1) } else { args.limit };
+    let options = discovery_options(&args.filters, args.depth.into(), limit)?;
 
     if args.json {
         let markers = discover(options).collect().await;
@@ -51,12 +52,4 @@ pub(crate) async fn scan(args: ScanArgs) -> Result<()> {
     }
 
     Ok(())
-}
-
-const fn scan_limit(args: &ScanArgs) -> Option<usize> {
-    if args.first {
-        return Some(1);
-    }
-
-    args.limit
 }

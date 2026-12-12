@@ -6,24 +6,11 @@ pub(super) async fn migration_contracts(database: &Database, url: &str) {
     crate::migrations::Migrator::up(&database.connection, Some(6))
         .await
         .unwrap();
-    let installation = database
-        .osu_installations()
-        .register(&marker("history-upgrade"), None)
-        .await
-        .unwrap()
-        .into_installation();
+    let installation = register_installation(database, "history-upgrade").await;
     let imported = snapshot("History upgrade", "/history-upgrade/audio");
-    let set = database
-        .beatmap_sets()
-        .insert(installation.id, &imported[0])
-        .await
-        .unwrap();
+    let set = insert_legacy_set(database, installation.id, &imported[0]).await;
     let source = SourceType::Local("{\"Unix\":[255,47,97]}".into());
-    let audio = database
-        .audio_sources()
-        .get_or_insert(&source)
-        .await
-        .unwrap();
+    let audio = insert_legacy_audio(database, &source).await;
     let map = insert_legacy_beatmap(
         database,
         set.id,

@@ -571,9 +571,9 @@ async fn audio_of(api: &ApiClient, title: &str) -> i32 {
 async fn effective(api: &ApiClient, assignment: &PlaybackAssignment) -> PlaybackParameters {
     let mut editor = Editor::default();
     editor.settings = api.audio_mods().await.unwrap();
-    editor
-        .effective(assignment.current_audio_source_id, assignment.mods)
-        .into()
+    crate::playback::playback_parameters(
+        editor.effective(assignment.current_audio_source_id, assignment.mods),
+    )
 }
 
 #[tokio::test]

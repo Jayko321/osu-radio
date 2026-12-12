@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result};
-use sea_orm::{ConnectionTrait, EntityTrait, Set, sea_query::OnConflict};
+use sea_orm::{EntityTrait, Set, sea_query::OnConflict};
 
 use crate::{entities::listening_history, model::SourceType};
 
@@ -56,58 +56,24 @@ impl ListeningHistoryRepository<'_> {
         &self,
         sources: &[SourceType],
     ) -> Result<HashMap<(String, String), i64>> {
-        use sea_orm::{ColumnTrait, Condition, QueryFilter};
-        let mut values = HashMap::new();
-        for chunk in sources.chunks(250) {
-            let condition = chunk.iter().fold(Condition::any(), |condition, source| {
-                condition.add(
-                    Condition::all()
-                        .add(listening_history::Column::AudioKind.eq(source.kind()))
-                        .add(listening_history::Column::SourceLocation.eq(source.location())),
-                )
-            });
-            for row in listening_history::Entity::find()
-                .filter(condition)
-                .all(&self.connection)
-                .await?
-            {
-                values.insert((row.audio_kind, row.source_location), row.last_played_at_ms);
-            }
-        }
-        Ok(values)
+        super::query_for_sources::<listening_history::Entity, _>(
+            &self.connection,
+            listening_history::Column::AudioKind,
+            listening_history::Column::SourceLocation,
+            sources,
+            |row| Ok(((row.audio_kind, row.source_location), row.last_played_at_ms)),
+        )
+        .await
     }
 
     pub async fn for_audio_sources(&self, ids: &[i32]) -> Result<HashMap<i32, i64>> {
-        let mut dates = HashMap::new();
-        for chunk in ids.chunks(500) {
-            let placeholders = (1..=chunk.len())
-                .map(|index| {
-                    #[cfg(feature = "postgres")]
-                    {
-                        format!("${index}")
-                    }
-                    #[cfg(feature = "sqlite")]
-                    {
-                        let _ = index;
-                        "?".to_owned()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            let rows = self.connection.query_all_raw(sea_orm::Statement::from_sql_and_values(
-                self.connection.get_database_backend(),
-                format!("SELECT a.id, h.last_played_at_ms FROM audio_sources a \
-                    JOIN listening_history h ON h.audio_kind = a.kind AND h.source_location = a.location \
-                    WHERE a.id IN ({placeholders})"),
-                chunk.iter().copied().map(sea_orm::Value::from),
-            )).await?;
-            for row in rows {
-                dates.insert(
-                    row.try_get("", "id")?,
-                    row.try_get("", "last_played_at_ms")?,
-                );
-            }
-        }
-        Ok(dates)
+        super::query_for_audio_sources(
+            &self.connection,
+            "listening_history",
+            "t.last_played_at_ms",
+            ids,
+            |row| Ok(row.try_get("", "last_played_at_ms")?),
+        )
+        .await
     }
 }
