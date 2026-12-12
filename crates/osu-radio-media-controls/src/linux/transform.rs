@@ -87,26 +87,27 @@ pub(super) fn changes(previous: &Published, current: &Published) -> Vec<Property
     if old.repeat != new.repeat {
         properties.push(Property::LoopStatus(loop_status(new.repeat)));
     }
+    let (old_caps, new_caps) = (old.capabilities, new.capabilities);
     for (changed, property) in [
         (
-            old.capabilities.play != new.capabilities.play,
-            Property::CanPlay(new.capabilities.play),
+            old_caps.play != new_caps.play,
+            Property::CanPlay(new_caps.play),
         ),
         (
-            old.capabilities.pause != new.capabilities.pause,
-            Property::CanPause(new.capabilities.pause),
+            old_caps.pause != new_caps.pause,
+            Property::CanPause(new_caps.pause),
         ),
         (
-            old.capabilities.next != new.capabilities.next,
-            Property::CanGoNext(new.capabilities.next),
+            old_caps.next != new_caps.next,
+            Property::CanGoNext(new_caps.next),
         ),
         (
-            old.capabilities.previous != new.capabilities.previous,
-            Property::CanGoPrevious(new.capabilities.previous),
+            old_caps.previous != new_caps.previous,
+            Property::CanGoPrevious(new_caps.previous),
         ),
         (
-            old.capabilities.seek != new.capabilities.seek,
-            Property::CanSeek(new.capabilities.seek),
+            old_caps.seek != new_caps.seek,
+            Property::CanSeek(new_caps.seek),
         ),
     ] {
         if changed {

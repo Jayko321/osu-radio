@@ -4,100 +4,48 @@ use axum::{
     extract::{Path, State, rejection::JsonRejection},
     http::StatusCode,
 };
-use radio_services::{AudioModsError, AudioModsSettings};
-use serde::{Deserialize, Serialize};
+use radio_protocol::{AudioModsMode, AudioModsPatch, AudioModsProfile, AudioModsSettings};
+use radio_services::AudioModsError;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) enum AudioModsMode {
-    None,
-    Dt,
-    Ht,
-}
-impl From<radio_services::AudioModsMode> for AudioModsMode {
-    fn from(mode: radio_services::AudioModsMode) -> Self {
-        match mode {
-            radio_services::AudioModsMode::None => Self::None,
-            radio_services::AudioModsMode::Dt => Self::Dt,
-            radio_services::AudioModsMode::Ht => Self::Ht,
-        }
-    }
-}
-impl From<AudioModsMode> for radio_services::AudioModsMode {
-    fn from(mode: AudioModsMode) -> Self {
-        match mode {
-            AudioModsMode::None => Self::None,
-            AudioModsMode::Dt => Self::Dt,
-            AudioModsMode::Ht => Self::Ht,
-        }
+pub(super) const fn wire_mods_mode(mode: radio_services::AudioModsMode) -> AudioModsMode {
+    match mode {
+        radio_services::AudioModsMode::None => AudioModsMode::None,
+        radio_services::AudioModsMode::Dt => AudioModsMode::Dt,
+        radio_services::AudioModsMode::Ht => AudioModsMode::Ht,
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-/// none requires 100/false, DT 101–200, HT 50–99. NC is DT with `adjust_pitch=true`.
-pub(crate) struct AudioModsProfile {
-    mode: AudioModsMode,
-    #[cfg_attr(feature = "docs", schema(minimum = 50, maximum = 200))]
-    speed_percent: u16,
-    adjust_pitch: bool,
-}
-impl From<radio_services::AudioModsProfile> for AudioModsProfile {
-    fn from(profile: radio_services::AudioModsProfile) -> Self {
-        Self {
-            mode: profile.mode.into(),
-            speed_percent: profile.speed_percent,
-            adjust_pitch: profile.adjust_pitch,
-        }
-    }
-}
-impl From<AudioModsProfile> for radio_services::AudioModsProfile {
-    fn from(profile: AudioModsProfile) -> Self {
-        Self {
-            mode: profile.mode.into(),
-            speed_percent: profile.speed_percent,
-            adjust_pitch: profile.adjust_pitch,
-        }
+const fn service_mods_mode(mode: AudioModsMode) -> radio_services::AudioModsMode {
+    match mode {
+        AudioModsMode::None => radio_services::AudioModsMode::None,
+        AudioModsMode::Dt => radio_services::AudioModsMode::Dt,
+        AudioModsMode::Ht => radio_services::AudioModsMode::Ht,
     }
 }
 
-#[derive(Debug, Serialize)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) struct AudioModsResponse {
-    individual_mods_enabled: bool,
-    global_profile: AudioModsProfile,
-}
-impl From<AudioModsSettings> for AudioModsResponse {
-    fn from(settings: AudioModsSettings) -> Self {
-        Self {
-            individual_mods_enabled: settings.individual_mods_enabled,
-            global_profile: settings.global_profile.into(),
-        }
+pub(super) const fn wire_mods_profile(
+    profile: radio_services::AudioModsProfile,
+) -> AudioModsProfile {
+    AudioModsProfile {
+        mode: wire_mods_mode(profile.mode),
+        speed_percent: profile.speed_percent,
+        adjust_pitch: profile.adjust_pitch,
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-/// Omitted fields are retained and the merged profile is validated before writing. Null is invalid.
-pub(crate) struct AudioModsPatch {
-    #[serde(default, deserialize_with = "super::audio_settings::present")]
-    #[cfg_attr(feature = "docs", schema(nullable = false))]
-    individual_mods_enabled: Option<bool>,
-    #[serde(default, deserialize_with = "super::audio_settings::present")]
-    #[cfg_attr(feature = "docs", schema(nullable = false))]
-    global_mode: Option<AudioModsMode>,
-    #[serde(default, deserialize_with = "super::audio_settings::present")]
-    #[cfg_attr(
-        feature = "docs",
-        schema(nullable = false, minimum = 50, maximum = 200)
-    )]
-    global_speed_percent: Option<u16>,
-    #[serde(default, deserialize_with = "super::audio_settings::present")]
-    #[cfg_attr(feature = "docs", schema(nullable = false))]
-    global_adjust_pitch: Option<bool>,
+const fn service_mods_profile(profile: AudioModsProfile) -> radio_services::AudioModsProfile {
+    radio_services::AudioModsProfile {
+        mode: service_mods_mode(profile.mode),
+        speed_percent: profile.speed_percent,
+        adjust_pitch: profile.adjust_pitch,
+    }
+}
+
+const fn wire_mods_settings(settings: radio_services::AudioModsSettings) -> AudioModsSettings {
+    AudioModsSettings {
+        individual_mods_enabled: settings.individual_mods_enabled,
+        global_profile: wire_mods_profile(settings.global_profile),
+    }
 }
 
 fn mods_error(error: anyhow::Error) -> ApiError {
@@ -109,32 +57,34 @@ fn mods_error(error: anyhow::Error) -> ApiError {
 }
 
 #[cfg_attr(feature = "docs", utoipa::path(get, path = "/api/user-data/audio-mods", tag = "user-data",
-    responses((status = OK, body = AudioModsResponse), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))))]
+    responses((status = OK, body = AudioModsSettings), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))))]
 pub(crate) async fn get(
     State(state): State<AppState>,
-) -> Result<Json<AudioModsResponse>, ApiError> {
-    Ok(Json(state.services().audio_mods().get().await?.into()))
+) -> Result<Json<AudioModsSettings>, ApiError> {
+    Ok(Json(wire_mods_settings(
+        state.services().audio_mods().get().await?,
+    )))
 }
 
 #[cfg_attr(feature = "docs", utoipa::path(patch, path = "/api/user-data/audio-mods", tag = "user-data", request_body = AudioModsPatch,
-    responses((status = OK, body = AudioModsResponse), (status = BAD_REQUEST, body = crate::error::ApiErrorBody), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))))]
+    responses((status = OK, body = AudioModsSettings), (status = BAD_REQUEST, body = crate::error::ApiErrorBody), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))))]
 pub(crate) async fn patch(
     State(state): State<AppState>,
     body: Result<Json<AudioModsPatch>, JsonRejection>,
-) -> Result<Json<AudioModsResponse>, ApiError> {
+) -> Result<Json<AudioModsSettings>, ApiError> {
     let Json(body) = body.map_err(|error| ApiError::bad_request(error.body_text()))?;
     let settings = state
         .services()
         .audio_mods()
         .update(radio_services::AudioModsPatch {
             individual_mods_enabled: body.individual_mods_enabled,
-            global_mode: body.global_mode.map(Into::into),
+            global_mode: body.global_mode.map(service_mods_mode),
             global_speed_percent: body.global_speed_percent,
             global_adjust_pitch: body.global_adjust_pitch,
         })
         .await
         .map_err(mods_error)?;
-    Ok(Json(settings.into()))
+    Ok(Json(wire_mods_settings(settings)))
 }
 
 #[cfg_attr(feature = "docs", utoipa::path(put, path = "/api/audio-sources/{id}/mods", tag = "user-data", params(("id" = i32, Path)), request_body = AudioModsProfile,
@@ -148,7 +98,7 @@ pub(crate) async fn put(
     state
         .services()
         .audio_mods()
-        .set_profile(id, Some(body.into()))
+        .set_profile(id, Some(service_mods_profile(body)))
         .await
         .map_err(mods_error)?;
     Ok(StatusCode::NO_CONTENT)

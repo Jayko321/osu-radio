@@ -311,11 +311,8 @@ async fn store_replaces_only_the_selected_installation_until_clear_is_explicit()
     assert!(summary.contains("already registered"));
     assert!(summary.contains("Stored 0 beatmap set(s), 0 beatmap(s)"));
 
-    let database_path = fixture.root.join("library.sqlite");
     {
-        let services = radio_services::Services::connect(database_path.to_str().unwrap())
-            .await
-            .unwrap();
+        let services = fixture.services().await;
         assert_eq!(services.osu_installations().all().await.unwrap().len(), 2);
         let sets = services
             .beatmap_sets()
@@ -341,9 +338,7 @@ async fn store_replaces_only_the_selected_installation_until_clear_is_explicit()
     let summary = stdout(&fixture.run(&["store", "--marker", "osu/osu!.db", "--clear"]));
     assert!(summary.contains("Cleared every previously stored beatmap"));
     {
-        let services = radio_services::Services::connect(database_path.to_str().unwrap())
-            .await
-            .unwrap();
+        let services = fixture.services().await;
         let installations = services.osu_installations().all().await.unwrap();
         assert_eq!(installations.len(), 1);
         assert_eq!(installations[0].root_path, std::path::Path::new("osu"));
@@ -443,10 +438,7 @@ async fn store_persists_audio_duration_without_changing_sources() {
     let audio = include_bytes!("../../osu-radio-server/tests/fixtures/tone.wav");
     fs::write(&path, audio).unwrap();
     json(&fixture.run(&["store", "--marker", "osu/osu!.db", "--json"]));
-    let services =
-        radio_services::Services::connect(fixture.root.join("library.sqlite").to_str().unwrap())
-            .await
-            .unwrap();
+    let services = fixture.services().await;
     let sets = services
         .beatmap_sets()
         .all_with_audio_sources()
@@ -456,6 +448,16 @@ async fn store_persists_audio_duration_without_changing_sources() {
     assert!((200..=350).contains(&sets[0].audio_sources[0].duration_ms.unwrap()));
     assert_eq!(fs::read(marker).unwrap(), before);
     assert_eq!(fs::read(path).unwrap(), audio);
+}
+
+#[cfg(feature = "sqlite")]
+async fn search_count(services: &radio_services::Services, query: &str) -> usize {
+    services
+        .beatmap_sets()
+        .search_tracks(query)
+        .await
+        .unwrap()
+        .len()
 }
 
 #[cfg(feature = "sqlite")]
@@ -481,52 +483,15 @@ async fn search_length_uses_full_audio_instead_of_stable_map_duration() {
     fs::write(&path, &wav).unwrap();
     let marker = root.join("osu!.db");
     let imported = json(&fixture.run(&["store", "--marker", marker.to_str().unwrap(), "--json"]));
-    let services =
-        radio_services::Services::connect(fixture.root.join("library.sqlite").to_str().unwrap())
-            .await
-            .unwrap();
+    let services = fixture.services().await;
+    assert_eq!(search_count(&services, "length>3s").await, 1);
+    assert_eq!(search_count(&services, "length<3s").await, 0);
     assert_eq!(
-        services
-            .beatmap_sets()
-            .search_tracks("length>3s")
-            .await
-            .unwrap()
-            .len(),
+        search_count(&services, "stars=5.25 status=ranked length>3s").await,
         1
     );
-    assert!(
-        services
-            .beatmap_sets()
-            .search_tracks("length<3s")
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(
-        services
-            .beatmap_sets()
-            .search_tracks("stars=5.25 status=ranked length>3s")
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-    assert!(
-        services
-            .beatmap_sets()
-            .search_tracks("stars=9")
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        services
-            .beatmap_sets()
-            .search_tracks("ranked!=2024")
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert_eq!(search_count(&services, "stars=9").await, 0);
+    assert_eq!(search_count(&services, "ranked!=2024").await, 0);
     assert_eq!(fs::read(&path).unwrap(), wav);
     fs::remove_file(&path).unwrap();
     let folder_id = i32::try_from(imported["installation_id"].as_i64().unwrap()).unwrap();
@@ -536,23 +501,8 @@ async fn search_length_uses_full_audio_instead_of_stable_map_duration() {
         .await
         .unwrap()
         .unwrap();
-    assert!(
-        services
-            .beatmap_sets()
-            .search_tracks("length>3s")
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(
-        services
-            .beatmap_sets()
-            .search_tracks("stars=5.25 status=ranked")
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(search_count(&services, "length>3s").await, 0);
+    assert_eq!(search_count(&services, "stars=5.25 status=ranked").await, 1);
 }
 
 #[cfg(feature = "sqlite")]
@@ -611,32 +561,13 @@ async fn real_lazer_imported_fields_reach_search() {
         .output()
         .unwrap();
     json(&result);
-    let services =
-        radio_services::Services::connect(fixture.root.join("library.sqlite").to_str().unwrap())
-            .await
-            .unwrap();
+    let services = fixture.services().await;
     for query in [
         "stars=5.25 status=loved ranked=2020 submitted=2017",
         "played=true lastplayed>1d",
     ] {
-        assert_eq!(
-            services
-                .beatmap_sets()
-                .search_tracks(query)
-                .await
-                .unwrap()
-                .len(),
-            1,
-            "{query}"
-        );
+        assert_eq!(search_count(&services, query).await, 1, "{query}");
     }
-    assert!(
-        services
-            .beatmap_sets()
-            .search_tracks("status=ranked")
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert_eq!(search_count(&services, "status=ranked").await, 0);
     assert_eq!(fs::read(root.join("client.realm")).unwrap(), marker_before);
 }

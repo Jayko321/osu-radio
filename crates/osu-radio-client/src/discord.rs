@@ -148,6 +148,11 @@ struct Desired {
     shutdown: bool,
     presence: Option<Presence>,
 }
+impl Desired {
+    fn presence_key(&self) -> Option<&Key> {
+        self.presence.as_ref().map(|presence| &presence.key)
+    }
+}
 
 /// Lazily starts one managed worker. No Discord connection or worker is created by default.
 #[derive(Default)]
@@ -178,8 +183,7 @@ impl Service {
     }
     pub(crate) fn update(&mut self, track: Option<&Track>, playback: &Playback) {
         let next = Presence::from_playback(track, playback);
-        let changed = self.desired.presence.as_ref().map(|value| &value.key)
-            != next.as_ref().map(|value| &value.key);
+        let changed = self.desired.presence_key() != next.as_ref().map(|value| &value.key);
         self.desired.presence = next;
         if changed {
             self.publish();
@@ -349,12 +353,15 @@ struct Worker<R> {
     deadline: Instant,
 }
 impl<R: Rpc> Worker<R> {
-    fn failed(&mut self, stage: &str, error: &Error) {
-        eprintln!("[discord] {stage}: {error:?}");
+    fn reset_connection(&mut self) {
         self.rpc.close();
         self.connected = false;
         self.sent = None;
         self.pending = None;
+    }
+    fn failed(&mut self, stage: &str, error: &Error) {
+        eprintln!("[discord] {stage}: {error:?}");
+        self.reset_connection();
         self.deadline = Instant::now()
             .checked_add(self.retry)
             .unwrap_or_else(Instant::now);
@@ -386,9 +393,7 @@ impl<R: Rpc> Worker<R> {
         match reply {
             Reply::Ack(nonce) => {
                 if self.pending.as_ref().is_some_and(|request| {
-                    request.nonce == nonce
-                        && request.key.as_ref()
-                            == state.presence.as_ref().map(|presence| &presence.key)
+                    request.nonce == nonce && request.key.as_ref() == state.presence_key()
                 }) {
                     if self
                         .pending
@@ -417,8 +422,7 @@ impl<R: Rpc> Worker<R> {
                         && request.artwork
                         && !request.fallback
                         && request.key.is_some()
-                        && request.key.as_ref()
-                            == state.presence.as_ref().map(|presence| &presence.key)
+                        && request.key.as_ref() == state.presence_key()
                     {
                         self.publish(state.presence.as_ref(), false, true)?;
                     }
@@ -435,10 +439,7 @@ impl<R: Rpc> Worker<R> {
         {
             eprintln!("[discord] clear: {error:?}");
         }
-        self.rpc.close();
-        self.connected = false;
-        self.sent = None;
-        self.pending = None;
+        self.reset_connection();
         self.retry = Duration::from_secs(1);
         self.deadline = Instant::now();
     }
@@ -481,7 +482,7 @@ fn run(rpc: impl Rpc, mut desired: watch::Receiver<Desired>, runtime: &tokio::ru
                 state = desired.borrow().clone();
             }
             if worker.connected
-                && state.presence.as_ref().map(|presence| &presence.key) != worker.sent.as_ref()
+                && state.presence_key() != worker.sent.as_ref()
                 && let Err(error) =
                     worker.publish(state.presence.as_ref(), worker.use_assets, false)
             {

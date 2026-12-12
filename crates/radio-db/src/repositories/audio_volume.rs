@@ -1,6 +1,6 @@
 use crate::{entities::audio_volume, model::SourceType};
 use anyhow::Result;
-use sea_orm::{ConnectionTrait, EntityTrait, Set, sea_query::OnConflict};
+use sea_orm::{EntityTrait, Set, sea_query::OnConflict};
 use std::collections::HashMap;
 
 pub struct AudioVolumeRepository<'a> {
@@ -26,6 +26,7 @@ impl AudioVolumeRepository<'_> {
         .await?;
         Ok(())
     }
+
     pub async fn delete(&self, source: &SourceType) -> Result<()> {
         audio_volume::Entity::delete_by_id((
             source.kind().to_owned(),
@@ -35,63 +36,37 @@ impl AudioVolumeRepository<'_> {
         .await?;
         Ok(())
     }
+
     pub async fn for_sources(
         &self,
         sources: &[SourceType],
     ) -> Result<HashMap<(String, String), u8>> {
-        use sea_orm::{ColumnTrait, Condition, QueryFilter};
-        let mut values = HashMap::new();
-        for chunk in sources.chunks(250) {
-            let condition = chunk.iter().fold(Condition::any(), |condition, source| {
-                condition.add(
-                    Condition::all()
-                        .add(audio_volume::Column::AudioKind.eq(source.kind()))
-                        .add(audio_volume::Column::SourceLocation.eq(source.location())),
-                )
-            });
-            for row in audio_volume::Entity::find()
-                .filter(condition)
-                .all(&self.connection)
-                .await?
-            {
-                values.insert(
+        super::query_for_sources::<audio_volume::Entity, _>(
+            &self.connection,
+            audio_volume::Column::AudioKind,
+            audio_volume::Column::SourceLocation,
+            sources,
+            |row| {
+                Ok((
                     (row.audio_kind, row.source_location),
                     u8::try_from(row.volume_percent)?,
-                );
-            }
-        }
-        Ok(values)
+                ))
+            },
+        )
+        .await
     }
 
     pub async fn for_audio_sources(&self, ids: &[i32]) -> Result<HashMap<i32, u8>> {
-        let mut volumes = HashMap::new();
-        for chunk in ids.chunks(500) {
-            let placeholders = (1..=chunk.len())
-                .map(|index| {
-                    #[cfg(feature = "postgres")]
-                    {
-                        format!("${index}")
-                    }
-                    #[cfg(feature = "sqlite")]
-                    {
-                        let _ = index;
-                        "?".to_owned()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            let rows = self.connection.query_all_raw(sea_orm::Statement::from_sql_and_values(
-                self.connection.get_database_backend(),
-                format!("SELECT a.id, v.volume_percent FROM audio_sources a \
-                    JOIN audio_volume v ON v.audio_kind = a.kind AND v.source_location = a.location \
-                    WHERE a.id IN ({placeholders})"),
-                chunk.iter().copied().map(sea_orm::Value::from),
-            )).await?;
-            for row in rows {
+        super::query_for_audio_sources(
+            &self.connection,
+            "audio_volume",
+            "t.volume_percent",
+            ids,
+            |row| {
                 let percent: i32 = row.try_get("", "volume_percent")?;
-                volumes.insert(row.try_get("", "id")?, u8::try_from(percent)?);
-            }
-        }
-        Ok(volumes)
+                Ok(u8::try_from(percent)?)
+            },
+        )
+        .await
     }
 }

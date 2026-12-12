@@ -4,9 +4,10 @@ use super::tests::{assignment, read_request, session_at};
 use super::*;
 use crate::controller::{
     AppCommand,
-    tests::{controller, queue_row, track},
+    tests::{controller, queue_item, track},
 };
 use std::sync::Arc;
+use std::time::Duration;
 
 #[test]
 fn selecting_a_search_result_is_presentation_only_and_explicit_play_targets_that_audio() {
@@ -15,7 +16,9 @@ fn selecting_a_search_result_is_presentation_only_and_explicit_play_targets_that
     let mut current = assignment(1, 10, 1, PlaybackMode::Playing);
     current.current_entry_id = Some(QueueEntryId::new(1).unwrap());
     state.player.assignment = Some(current.clone());
-    state.upcoming.view.entries = vec![queue_row(track(1), 1), queue_row(track(3), 2)].into();
+    let row1 = queue_item(&mut state, track(1), 1);
+    let row2 = queue_item(&mut state, track(3), 2);
+    state.upcoming.entries = vec![row1, row2];
     state.library.query = "B".into();
     state.command(AppCommand::SelectTrack(Some(2)));
     assert!(state.player.commands.is_empty() && !state.player.command_busy);
@@ -23,17 +26,15 @@ fn selecting_a_search_result_is_presentation_only_and_explicit_play_targets_that
     assert_eq!(
         state
             .upcoming
-            .view
             .entries
             .iter()
             .map(|row| row.audio_source_id)
             .collect::<Vec<_>>(),
         [Some(1), Some(3)]
     );
+    let selected = state.player.selected_track(&state.tracks);
     assert!(matches!(
-        state
-            .player
-            .primary_action(state.player.selected_track(), None),
+        state.player.primary_action(selected.as_ref(), None),
         Some(crate::view_models::player::PrimaryAction::Playback(
             PlaybackCommand::Play {
                 audio_source_id: Some(2)
@@ -72,11 +73,12 @@ async fn insert_and_check_responses_keep_empty_exhausted_playing_and_paused_laun
         state.replace_tracks(vec![track(42)], true);
         state.command(AppCommand::SelectTrack(Some(42)));
         if exhausted {
-            state.upcoming.view.entries =
-                vec![queue_row(track(7), 1), queue_row(track(8), 2)].into();
-            state.upcoming.view.history_len = 2;
+            let row1 = queue_item(&mut state, track(7), 1);
+            let row2 = queue_item(&mut state, track(8), 2);
+            state.upcoming.entries = vec![row1, row2];
+            state.upcoming.history_len = 2;
         }
-        let confirmed = state.upcoming.view.entries.clone();
+        let confirmed = state.upcoming.entries.clone();
         let generation = state.playback.as_ref().unwrap().generation();
         let response = serde_json::json!({
             "current_entry_id": initial.current_entry_id,
@@ -146,7 +148,7 @@ async fn insert_and_check_responses_keep_empty_exhausted_playing_and_paused_laun
                 .unwrap()
                 .unwrap();
             state.complete(completed);
-            assert_eq!(state.upcoming.view.entries, confirmed);
+            assert_eq!(state.upcoming.entries, confirmed);
             assert_eq!(state.library.selected, Some(42));
             let launch = state.player.assignment.as_ref().unwrap();
             assert_eq!(
@@ -158,7 +160,6 @@ async fn insert_and_check_responses_keep_empty_exhausted_playing_and_paused_laun
         assert!(
             state
                 .upcoming
-                .view
                 .operation_error
                 .as_ref()
                 .unwrap()

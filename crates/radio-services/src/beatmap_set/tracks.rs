@@ -15,6 +15,23 @@ pub struct LibraryTrack {
     pub difficulties: Vec<TrackDifficulty>,
 }
 
+impl LibraryTrack {
+    pub(crate) const fn empty(audio_source_id: i32) -> Self {
+        Self {
+            audio_source_id,
+            last_played_at_ms: None,
+            volume_percent: None,
+            mods: None,
+            title: None,
+            title_unicode: None,
+            artist: None,
+            artist_unicode: None,
+            cover_beatmap_id: None,
+            difficulties: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrackDifficulty {
     pub osu_last_played_at_ms: Option<i64>,
@@ -32,21 +49,7 @@ pub(crate) fn from_sets(sets: Vec<BeatmapSetWithAudio>) -> Vec<LibraryTrack> {
         for audio in set.audio_sources {
             if let std::collections::hash_map::Entry::Vacant(entry) = groups.entry(audio.id) {
                 order.push(audio.id);
-                entry.insert((
-                    None,
-                    LibraryTrack {
-                        audio_source_id: audio.id,
-                        last_played_at_ms: None,
-                        volume_percent: None,
-                        mods: None,
-                        title: None,
-                        title_unicode: None,
-                        artist: None,
-                        artist_unicode: None,
-                        cover_beatmap_id: None,
-                        difficulties: Vec::new(),
-                    },
-                ));
+                entry.insert((None, LibraryTrack::empty(audio.id)));
             }
         }
         for map in set.beatmaps {

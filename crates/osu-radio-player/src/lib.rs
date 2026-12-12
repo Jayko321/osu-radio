@@ -113,16 +113,18 @@ impl Player {
             .open_sink_or_fallback()?;
         device.log_on_drop(false);
         let mixer = device.mixer().clone();
-        let mut player = Self::with_output(mixer, Some(device));
-        player.output_error = output_error;
-        Ok(player)
+        Ok(Self::with_output(mixer, Some(device), output_error))
     }
 
-    fn with_output(mixer: Mixer, device: Option<MixerDeviceSink>) -> Self {
+    fn with_output(
+        mixer: Mixer,
+        device: Option<MixerDeviceSink>,
+        output_error: Arc<Mutex<Option<String>>>,
+    ) -> Self {
         Self {
             sink: rodio::Player::connect_new(&mixer),
             source: None,
-            output_error: Arc::new(Mutex::new(None)),
+            output_error,
             mixer,
             _device: device,
             path: None,
@@ -137,10 +139,11 @@ impl Player {
     /// Prepare a file paused. Opening/decoding failures preserve the previous track.
     pub fn load(&mut self, path: impl AsRef<Path>) -> Result<(), PlayerError> {
         self.check_output()?;
-        let decoder = Self::decode(path.as_ref())?;
+        let path = path.as_ref();
+        let decoder = Self::decode(path)?;
         let duration = decoder.total_duration();
         self.replace(decoder, Duration::ZERO, PlayerState::Paused);
-        self.path = Some(path.as_ref().to_owned());
+        self.path = Some(path.to_owned());
         self.duration = duration;
         Ok(())
     }
@@ -275,7 +278,7 @@ impl Player {
         }
     }
 
-    fn decode(path: &Path) -> Result<Decoder<BufReader<File>>, PlayerError> {
+    fn decode(path: &Path) -> Result<FileDecoder, PlayerError> {
         // TryFrom<File> uses content detection and supplies length/seekability.
         Ok(Decoder::try_from(File::open(path)?)?)
     }
@@ -293,7 +296,7 @@ impl Player {
         Ok(())
     }
 
-    fn replace(&mut self, decoder: Decoder<BufReader<File>>, offset: Duration, state: PlayerState) {
+    fn replace(&mut self, decoder: FileDecoder, offset: Duration, state: PlayerState) {
         let sink = rodio::Player::connect_new(&self.mixer);
         sink.pause();
         sink.set_volume(self.volume);

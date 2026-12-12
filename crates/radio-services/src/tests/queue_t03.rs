@@ -422,24 +422,20 @@ async fn validation(db: &TestDatabase, playlist: &Playlist) {
 async fn rollback_and_writers(db: &TestDatabase, other: &TestDatabase, playlist: &Playlist) {
     let before = db.queue().snapshot().await.unwrap();
     let reject_id = before.last_entry_id.checked_add(2).unwrap();
-    #[cfg(feature = "sqlite")]
-    sql(db, &format!("CREATE TRIGGER reject_t03 BEFORE INSERT ON queue_entries WHEN NEW.id = {reject_id} BEGIN SELECT RAISE(ABORT, 'T03 rollback'); END")).await;
-    #[cfg(feature = "postgres")]
-    {
-        sql(db, &format!("CREATE FUNCTION reject_t03_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.id = {reject_id} THEN RAISE EXCEPTION 'T03 rollback'; END IF; RETURN NEW; END $$")).await;
-        sql(db, "CREATE TRIGGER reject_t03 BEFORE INSERT ON queue_entries FOR EACH ROW EXECUTE FUNCTION reject_t03_fn()").await;
-    }
+    install_abort_trigger(
+        db,
+        "reject_t03",
+        "INSERT",
+        "queue_entries",
+        Some(&format!("NEW.id = {reject_id}")),
+        "T03 rollback",
+    )
+    .await;
     assert!(db.playlists().append_to_queue(playlist.id).await.is_err());
     assert_eq!(other.queue().snapshot().await.unwrap(), before);
     assert!(db.playlists().play(playlist.id, None).await.is_err());
     assert_eq!(other.queue().snapshot().await.unwrap(), before);
-    #[cfg(feature = "sqlite")]
-    sql(db, "DROP TRIGGER reject_t03").await;
-    #[cfg(feature = "postgres")]
-    {
-        sql(db, "DROP TRIGGER reject_t03 ON queue_entries").await;
-        sql(db, "DROP FUNCTION reject_t03_fn()").await;
-    }
+    remove_abort_trigger(db, "reject_t03", "queue_entries").await;
     let old_check = db.queue().pending_checks().await.unwrap().remove(0);
     db.queue().clear().await.unwrap();
     let first = db.playlists();
@@ -498,10 +494,7 @@ async fn history_limit(db: &TestDatabase, playlist: &Playlist, audio: i32) {
         state.current_entry_id = Some(state.entries[5001].id);
         state.history_len = 5001;
         state.mode = Mode::Paused;
-        let tx = db.database.begin().await.unwrap();
-        tx.user_data().lock().await.unwrap();
-        tx.queue().save(&state).await.unwrap();
-        tx.commit().await.unwrap();
+        save_queue(db, &state).await;
         let assignment = db.queue().playback().await.unwrap();
         assert_eq!(
             db.playlists().append_to_queue(empty.id).await.unwrap(),

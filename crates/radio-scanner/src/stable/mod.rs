@@ -14,7 +14,9 @@ use std::{
 use anyhow::{Context, Result};
 use radio_core::{
     OsuKind,
-    import_types::{ImportedBeatmapSet, ImportedSnapshot, RealmFile, RealmNamedFileUsage},
+    import_types::{
+        ImportedBeatmapSet, ImportedCollection, ImportedSnapshot, RealmFile, RealmNamedFileUsage,
+    },
 };
 
 /// Import a complete stable snapshot. Audio and artwork remain source references.
@@ -36,48 +38,73 @@ pub(crate) async fn count_beatmaps(db_path: &Path) -> Result<usize> {
         .context("stable database count task failed")?
 }
 
-fn count(db_path: &Path) -> Result<usize> {
-    let db_path = std::path::absolute(db_path)?;
+fn load_database(db_path: &Path) -> Result<(PathBuf, Vec<u8>, PathBuf)> {
+    let db_path = std::path::absolute(db_path)
+        .with_context(|| format!("failed to resolve `{}`", db_path.display()))?;
     let bytes = fs::read(&db_path)
         .with_context(|| format!("failed to read stable database `{}`", db_path.display()))?;
-    let installation = db_path.parent().context("database path has no parent")?;
-    let songs = media::songs_directory(installation)?;
-    let count = reader::decode_with(&bytes, &db_path, |count: &mut usize, record| {
-        let context = || {
-            format!(
-                "{}: record {}, byte offset {}",
-                db_path.display(),
-                record.index,
-                record.offset
-            )
-        };
-        let folder = media::relative_path(&record.folder).with_context(context)?;
-        let osu_file = media::relative_path(&record.osu_file).with_context(context)?;
-        if let Some(audio) = record
-            .beatmap
-            .metadata
-            .as_ref()
-            .and_then(|metadata| metadata.audio_file.as_ref())
-        {
-            media::relative_path(audio).with_context(context)?;
+    let installation = db_path
+        .parent()
+        .context("database path has no parent")?
+        .to_path_buf();
+    Ok((db_path, bytes, installation))
+}
+
+fn read_collections(installation: &Path) -> Result<Vec<ImportedCollection>> {
+    let collection_path = installation.join("collection.db");
+    match fs::read(&collection_path) {
+        Ok(bytes) => reader::decode_collections(&bytes, &collection_path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => {
+            Err(error).with_context(|| format!("failed to read `{}`", collection_path.display()))
         }
-        if let Ok(Some(background)) = media::background(&songs.join(folder).join(osu_file)) {
-            media::relative_path(&background).with_context(context)?;
+    }
+}
+
+fn normalize_record_paths(
+    record: &mut reader::Record,
+    db_path: &Path,
+    songs: &Path,
+    warn_artwork: bool,
+) -> Result<PathBuf> {
+    let (index, offset) = (record.index, record.offset);
+    let context = || {
+        format!(
+            "{}: record {index}, byte offset {offset}",
+            db_path.display()
+        )
+    };
+    let folder = media::relative_path(&record.folder).with_context(context)?;
+    let directory = songs.join(folder);
+    let osu_file = media::relative_path(&record.osu_file).with_context(context)?;
+    let metadata = record
+        .beatmap
+        .metadata
+        .as_mut()
+        .context("missing stable metadata")?;
+    if let Some(audio) = &mut metadata.audio_file {
+        *audio = media::relative_path(audio).with_context(context)?;
+    }
+    match media::background(&directory.join(osu_file)) {
+        Ok(Some(background)) => {
+            metadata.background_file =
+                Some(media::relative_path(&background).with_context(context)?);
         }
+        Err(error) if warn_artwork => eprintln!("{}: artwork unavailable: {error:#}", context()),
+        Ok(None) | Err(_) => {}
+    }
+    Ok(directory)
+}
+
+fn count(db_path: &Path) -> Result<usize> {
+    let (db_path, bytes, installation) = load_database(db_path)?;
+    let songs = media::songs_directory(&installation)?;
+    let count = reader::decode_with(&bytes, &db_path, |count: &mut usize, mut record| {
+        normalize_record_paths(&mut record, &db_path, &songs, false)?;
         *count = count.checked_add(1).context("beatmap count overflow")?;
         Ok(())
     })?;
-    let collection_path = installation.join("collection.db");
-    match fs::read(&collection_path) {
-        Ok(bytes) => {
-            reader::decode_collections(&bytes, &collection_path)?;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to read `{}`", collection_path.display()));
-        }
-    }
+    read_collections(&installation)?;
     Ok(count)
 }
 
@@ -87,36 +114,14 @@ struct Group {
 }
 
 fn import(db_path: &Path) -> Result<ImportedSnapshot> {
-    let db_path = std::path::absolute(db_path)
-        .with_context(|| format!("failed to resolve `{}`", db_path.display()))?;
-    let bytes = fs::read(&db_path)
-        .with_context(|| format!("failed to read stable database `{}`", db_path.display()))?;
+    let (db_path, bytes, installation) = load_database(db_path)?;
     let records = reader::decode(&bytes, &db_path)?;
-    let installation = db_path.parent().context("database path has no parent")?;
-    let collection_path = installation.join("collection.db");
-    let collections = match fs::read(&collection_path) {
-        Ok(bytes) => reader::decode_collections(&bytes, &collection_path)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to read `{}`", collection_path.display()));
-        }
-    };
-    let songs = media::songs_directory(installation)?;
+    let collections = read_collections(&installation)?;
+    let songs = media::songs_directory(&installation)?;
     let mut indexes = HashMap::<PathBuf, usize>::new();
     let mut groups = Vec::<Group>::new();
     for mut record in records {
-        let context = || {
-            format!(
-                "{}: record {}, byte offset {}",
-                db_path.display(),
-                record.index,
-                record.offset
-            )
-        };
-        let folder = media::relative_path(&record.folder).with_context(context)?;
-        let directory = songs.join(folder);
-        let osu_file = media::relative_path(&record.osu_file).with_context(context)?;
+        let directory = normalize_record_paths(&mut record, &db_path, &songs, true)?;
         let index = *indexes.entry(directory.clone()).or_insert_with(|| {
             let index = groups.len();
             groups.push(Group {
@@ -139,23 +144,13 @@ fn import(db_path: &Path) -> Result<ImportedSnapshot> {
         if group.set.online_id != record.online_id {
             group.set.online_id = None;
         }
-        let metadata = record
-            .beatmap
-            .metadata
-            .as_mut()
-            .context("missing stable metadata")?;
-        if let Some(audio) = &mut metadata.audio_file {
-            *audio = media::relative_path(audio).with_context(context)?;
-            add_file(group, &directory, audio);
-        }
-        match media::background(&directory.join(osu_file)) {
-            Ok(Some(background)) => {
-                let background = media::relative_path(&background).with_context(context)?;
-                add_file(group, &directory, &background);
-                metadata.background_file = Some(background);
+        if let Some(metadata) = &record.beatmap.metadata {
+            if let Some(audio) = metadata.audio_file.as_deref() {
+                add_file(group, &directory, audio);
             }
-            Ok(None) => {}
-            Err(error) => eprintln!("{}: artwork unavailable: {error:#}", context()),
+            if let Some(background) = metadata.background_file.as_deref() {
+                add_file(group, &directory, background);
+            }
         }
         group.set.beatmaps.push(record.beatmap);
     }

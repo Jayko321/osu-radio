@@ -289,28 +289,28 @@ async fn synthetic_fixture_validates_benchmark_search_and_all_reference_stages()
         .all_with_audio_sources()
         .await
         .unwrap();
-    for (query, sets, tracks, maps_per_set) in [
-        ("rock", 6, 12, 4),
-        ("rock hard", 6, 6, 2),
-        ("星", 1, 2, 4),
-        ("does-not-exist-zzzz", 0, 0, 0),
-        ("", 6, 12, 4),
+    for (query, tracks, diffs_per_track) in [
+        ("rock", 12, 2),
+        ("rock hard", 6, 2),
+        ("星", 2, 2),
+        ("does-not-exist-zzzz", 0, 0),
+        ("", 12, 2),
     ] {
-        let found = services
-            .beatmap_sets()
-            .search_with_audio_sources(query)
-            .await
-            .unwrap();
-        assert_eq!(found.len(), sets, "{query}");
-        assert!(
-            found
-                .iter()
-                .all(|set| set.beatmaps.len() == maps_per_set && set.has_multiple_audio_sources)
-        );
         let found_tracks = services.beatmap_sets().search_tracks(query).await.unwrap();
         assert_eq!(found_tracks.len(), tracks, "{query}");
+        assert!(found_tracks.iter().all(|track| {
+            track.difficulties.len() == diffs_per_track
+                && track
+                    .difficulties
+                    .iter()
+                    .all(|map| map.set_has_multiple_audio_sources)
+        }));
         if query == "星" {
-            assert!(found.iter().all(|set| set.beatmap_set.id == 1));
+            assert!(
+                found_tracks
+                    .iter()
+                    .all(|track| track.difficulties.iter().all(|map| map.beatmap_set_id == 1))
+            );
             assert_eq!(
                 found_tracks
                     .iter()

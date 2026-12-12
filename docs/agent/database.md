@@ -804,8 +804,6 @@ also seed the persisted revision/token/ID counters at BIGINT's maximum: failed c
 the exact queue and playback assignment. A missing settings row is tested inside
 a rolled-back fixture; get/settings/update/lock report the missing row and never
 recreate it implicitly.
-The [coverage worklist](test-coverage.md) keeps declaration/consumer evidence
-separate from source-line measurements and remaining projection audits.
 [Field projection contracts](../../crates/radio-db/src/tests/model_projections.rs)
 use explicit expected metadata/set/beatmap values and compare complete library,
 search and playlist projections on SQLite and disposable PostgreSQL. They cover
@@ -859,10 +857,8 @@ or Windows deployment.
 Executed on Linux on 2026-10-15 for the per-file test audit: SQLite repository
 tests passed 10 checks, and PostgreSQL 18.6 passed six repository checks (including
 the shared migration lifecycle) and the service contract on two fresh
-`radio_db_test_*` databases. SQLite service regressions and scoped denied-warning
-Clippy results are recorded in the [coverage worklist](test-coverage.md).
-The temporary loopback PostgreSQL cluster was stopped and removed after the run;
-the configured application database was not opened. These are fixture-backed
+`radio_db_test_*` databases. The temporary loopback PostgreSQL cluster was stopped
+and removed after the run; the configured application database was not opened. These are fixture-backed
 persistence checks, not native Windows or frontend acceptance.
 
 Executed on Linux on 2026-09-14: repository/service contracts passed with SQLite

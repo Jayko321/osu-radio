@@ -69,6 +69,20 @@ pub(crate) enum Message {
     DeviceFailure(u64),
 }
 
+fn lock_generation(mutex: &Mutex<u64>) -> std::sync::MutexGuard<'_, u64> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn validate_volume(volume: f32) -> Result<(), String> {
+    if volume.is_finite() && (0.0..=1.0).contains(&volume) {
+        Ok(())
+    } else {
+        Err("volume must be a finite value between 0 and 1".into())
+    }
+}
+
 /// The mutex linearizes a new request against the synchronous engine's load/play commit.
 /// A response that has become stale can never replace the current source.
 pub(crate) struct Worker {
@@ -103,24 +117,18 @@ impl Worker {
                     match receiver.recv_timeout(Duration::from_millis(100)) {
                         Ok(Command::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Ok(command) => {
-                            let guard = worker_generation
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let guard = lock_generation(&worker_generation);
                             if let Some(request) = core.command(command, *guard) {
                                 let _ = downloads.send(Message::Download(request));
                             }
                             drop(guard);
-                            while let Some(feedback) = core.feedback.pop_front() {
-                                let _ = downloads.send(feedback);
-                            }
+                            core.drain_feedback(&downloads);
                             emit(core.state.clone());
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             let previous = core.state.clone();
                             core.refresh();
-                            while let Some(feedback) = core.feedback.pop_front() {
-                                let _ = downloads.send(feedback);
-                            }
+                            core.drain_feedback(&downloads);
                             if previous != core.state
                                 || core.state.snapshot.state == PlayerState::Playing
                             {
@@ -143,25 +151,15 @@ impl Worker {
         ))
     }
     pub fn invalidate(&self) -> u64 {
-        let mut generation = self
-            .generation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut generation = lock_generation(&self.generation);
         *generation = generation.wrapping_add(1);
         *generation
     }
     pub fn generation(&self) -> u64 {
-        *self
-            .generation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        *lock_generation(&self.generation)
     }
     pub fn is_current(&self, candidate: u64) -> bool {
-        *self
-            .generation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            == candidate
+        self.generation() == candidate
     }
     pub fn send(&self, command: Command) {
         let _ = self.commands.send(command);
@@ -225,12 +223,10 @@ impl Engine for Player {
     }
 }
 
-impl From<crate::models::AudioModsProfile> for PlaybackParameters {
-    fn from(profile: crate::models::AudioModsProfile) -> Self {
-        Self {
-            speed: f32::from(profile.speed_percent) / 100.0,
-            adjust_pitch: profile.adjust_pitch,
-        }
+pub(crate) fn playback_parameters(profile: crate::models::AudioModsProfile) -> PlaybackParameters {
+    PlaybackParameters {
+        speed: f32::from(profile.speed_percent) / 100.0,
+        adjust_pitch: profile.adjust_pitch,
     }
 }
 
@@ -264,6 +260,11 @@ impl<E> Default for Core<E> {
     }
 }
 impl<E: Engine> Core<E> {
+    fn drain_feedback(&mut self, sender: &tokio::sync::mpsc::UnboundedSender<Message>) {
+        while let Some(feedback) = self.feedback.pop_front() {
+            let _ = sender.send(feedback);
+        }
+    }
     /// What the engine is told; `state.snapshot.volume` keeps the real level.
     const fn engine_volume(&self, volume: f32) -> f32 {
         if self.muted { 0.0 } else { volume }
@@ -285,8 +286,8 @@ impl<E: Engine> Core<E> {
                 if candidate != generation {
                     return None;
                 }
-                if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
-                    self.state.error = Some("volume must be a finite value between 0 and 1".into());
+                if let Err(error) = validate_volume(volume) {
+                    self.state.error = Some(error);
                     return None;
                 }
                 if !parameters.speed.is_finite() || !(0.5..=2.0).contains(&parameters.speed) {
@@ -437,17 +438,13 @@ impl<E: Engine> Core<E> {
                 }
                 result
             }
-            Command::SetVolume(volume) => {
-                if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
-                    Err("volume must be a finite value between 0 and 1".into())
-                } else {
-                    self.state.snapshot.volume = volume;
-                    let engine_volume = self.engine_volume(volume);
-                    self.player
-                        .as_mut()
-                        .map_or(Ok(()), |player| player.volume(engine_volume))
-                }
-            }
+            Command::SetVolume(volume) => validate_volume(volume).and_then(|()| {
+                self.state.snapshot.volume = volume;
+                let engine_volume = self.engine_volume(volume);
+                self.player
+                    .as_mut()
+                    .map_or(Ok(()), |player| player.volume(engine_volume))
+            }),
             Command::SetMuted(muted) => {
                 self.muted = muted;
                 let engine_volume = self.engine_volume(self.state.snapshot.volume);
@@ -624,97 +621,84 @@ mod tests {
         file.write_all(bytes).unwrap();
         file
     }
-    fn assign(
-        core: &mut Core<FakeEngine>,
+    fn assign_cmd(
+        generation: u64,
+        playback_token: u64,
+        id: Option<i32>,
+        mode: PlaybackMode,
+        volume: f32,
+    ) -> Command {
+        Command::Assign {
+            entry_id: None,
+            waiting_for_check: false,
+            generation,
+            id,
+            playback_token,
+            mode,
+            volume,
+            parameters: PlaybackParameters::default(),
+        }
+    }
+    fn assign_entry_cmd(
+        generation: u64,
+        entry_id: i64,
+        waiting_for_check: bool,
+        playback_token: u64,
+        mode: PlaybackMode,
+        volume: f32,
+    ) -> Command {
+        Command::Assign {
+            entry_id: Some(crate::models::QueueEntryId::new(entry_id).unwrap()),
+            waiting_for_check,
+            generation,
+            id: Some(10),
+            playback_token,
+            mode,
+            volume,
+            parameters: PlaybackParameters::default(),
+        }
+    }
+    fn loaded(generation: u64, id: i32, bytes: &[u8]) -> Command {
+        Command::Loaded {
+            generation,
+            id,
+            result: Ok(file(bytes)),
+        }
+    }
+    fn assign<E: Engine>(
+        core: &mut Core<E>,
         generation: u64,
         token: u64,
         id: i32,
         mode: PlaybackMode,
     ) -> Option<Download> {
+        let volume = core.state.snapshot.volume;
         core.command(
-            Command::Assign {
-                entry_id: None,
-                waiting_for_check: false,
-                generation,
-                id: Some(id),
-                playback_token: token,
-                mode,
-                volume: core.state.snapshot.volume,
-                parameters: PlaybackParameters::default(),
-            },
+            assign_cmd(generation, token, Some(id), mode, volume),
             generation,
         )
     }
     fn load(core: &mut Core<FakeEngine>, token: u64, id: i32) {
         assert!(assign(core, token, token, id, PlaybackMode::Playing).is_some());
-        core.command(
-            Command::Loaded {
-                generation: token,
-                id,
-                result: Ok(file(b"mp3")),
-            },
-            token,
-        );
+        core.command(loaded(token, id, b"mp3"), token);
         assert_eq!(core.feedback.pop_front(), Some(Message::Started(token)));
     }
     #[test]
     fn assignments_apply_volume_before_first_sample_resume_and_cached_queue_restart() {
         let mut core = Core::<FakeEngine>::default();
         for (token, percent) in [(1, 10_u8), (2, 20), (3, 0), (4, 100)] {
+            let volume = f32::from(percent) / 100.0;
             core.command(
-                Command::Assign {
-                    entry_id: None,
-                    waiting_for_check: false,
-                    generation: token,
-                    id: Some(10),
-                    playback_token: token,
-                    mode: PlaybackMode::Playing,
-                    volume: f32::from(percent) / 100.0,
-                    parameters: PlaybackParameters::default(),
-                },
+                assign_cmd(token, token, Some(10), PlaybackMode::Playing, volume),
                 token,
             );
             if token == 1 {
-                core.command(
-                    Command::Loaded {
-                        generation: token,
-                        id: 10,
-                        result: Ok(file(b"mp3")),
-                    },
-                    token,
-                );
+                core.command(loaded(token, 10, b"mp3"), token);
             }
-            assert_eq!(
-                core.player.as_ref().unwrap().play_volumes,
-                [f32::from(percent) / 100.0]
-            );
+            assert_eq!(core.player.as_ref().unwrap().play_volumes, [volume]);
         }
-        core.command(
-            Command::Assign {
-                entry_id: None,
-                waiting_for_check: false,
-                generation: 4,
-                id: Some(10),
-                playback_token: 4,
-                mode: PlaybackMode::Paused,
-                volume: 0.2,
-                parameters: PlaybackParameters::default(),
-            },
-            4,
-        );
-        core.command(
-            Command::Assign {
-                entry_id: None,
-                waiting_for_check: false,
-                generation: 4,
-                id: Some(10),
-                playback_token: 4,
-                mode: PlaybackMode::Playing,
-                volume: 0.1,
-                parameters: PlaybackParameters::default(),
-            },
-            4,
-        );
+        core.command(assign_cmd(4, 4, Some(10), PlaybackMode::Paused, 0.2), 4);
+        core.command(assign_cmd(4, 4, Some(10), PlaybackMode::Playing, 0.1), 4);
         assert_eq!(
             core.player
                 .as_ref()
@@ -725,19 +709,7 @@ mod tests {
                 .to_bits(),
             0.1_f32.to_bits()
         );
-        core.command(
-            Command::Assign {
-                entry_id: None,
-                waiting_for_check: false,
-                generation: 3,
-                id: Some(10),
-                playback_token: 3,
-                mode: PlaybackMode::Playing,
-                volume: 1.0,
-                parameters: PlaybackParameters::default(),
-            },
-            4,
-        );
+        core.command(assign_cmd(3, 3, Some(10), PlaybackMode::Playing, 1.0), 4);
         assert_eq!(core.state.snapshot.volume.to_bits(), 0.1_f32.to_bits());
     }
     #[test]
@@ -974,95 +946,16 @@ mod tests {
     fn explicit_resume_reports_each_device_open_failure_with_the_same_token() {
         DEVICE_OPEN_FAILURES.with(|remaining| remaining.set(2));
         let mut core = Core::<MissingDevice>::default();
-        core.command(
-            Command::Assign {
-                entry_id: None,
-                waiting_for_check: false,
-                generation: 1,
-                id: Some(10),
-                playback_token: 4,
-                mode: PlaybackMode::Playing,
-                volume: core.state.snapshot.volume,
-                parameters: PlaybackParameters::default(),
-            },
-            1,
-        );
-        core.command(
-            Command::Loaded {
-                generation: 1,
-                id: 10,
-                result: Ok(file(b"mp3")),
-            },
-            1,
-        );
+        assign(&mut core, 1, 4, 10, PlaybackMode::Playing);
+        core.command(loaded(1, 10, b"mp3"), 1);
         assert_eq!(core.feedback.pop_front(), Some(Message::DeviceFailure(4)));
-        core.command(
-            Command::Assign {
-                entry_id: None,
-                waiting_for_check: false,
-                generation: 1,
-                id: Some(10),
-                playback_token: 4,
-                mode: PlaybackMode::Paused,
-                volume: core.state.snapshot.volume,
-                parameters: PlaybackParameters::default(),
-            },
-            1,
-        );
-        core.command(
-            Command::Assign {
-                entry_id: None,
-                waiting_for_check: false,
-                generation: 1,
-                id: Some(10),
-                playback_token: 4,
-                mode: PlaybackMode::Playing,
-                volume: core.state.snapshot.volume,
-                parameters: PlaybackParameters::default(),
-            },
-            1,
-        );
+        assign(&mut core, 1, 4, 10, PlaybackMode::Paused);
+        assign(&mut core, 1, 4, 10, PlaybackMode::Playing);
         assert_eq!(core.feedback.pop_front(), Some(Message::DeviceFailure(4)));
-        core.command(
-            Command::Assign {
-                entry_id: None,
-                waiting_for_check: false,
-                generation: 1,
-                id: Some(10),
-                playback_token: 4,
-                mode: PlaybackMode::Playing,
-                volume: core.state.snapshot.volume,
-                parameters: PlaybackParameters::default(),
-            },
-            1,
-        );
+        assign(&mut core, 1, 4, 10, PlaybackMode::Playing);
         assert!(core.feedback.pop_front().is_none());
-        core.command(
-            Command::Assign {
-                entry_id: None,
-                waiting_for_check: false,
-                generation: 1,
-                id: Some(10),
-                playback_token: 4,
-                mode: PlaybackMode::Paused,
-                volume: core.state.snapshot.volume,
-                parameters: PlaybackParameters::default(),
-            },
-            1,
-        );
-        core.command(
-            Command::Assign {
-                entry_id: None,
-                waiting_for_check: false,
-                generation: 1,
-                id: Some(10),
-                playback_token: 4,
-                mode: PlaybackMode::Playing,
-                volume: core.state.snapshot.volume,
-                parameters: PlaybackParameters::default(),
-            },
-            1,
-        );
+        assign(&mut core, 1, 4, 10, PlaybackMode::Paused);
+        assign(&mut core, 1, 4, 10, PlaybackMode::Playing);
         assert_eq!(core.state.snapshot.state, PlayerState::Playing);
         assert!(core.state.error.is_none());
         assert_eq!(core.feedback.pop_front(), Some(Message::Started(4)));
@@ -1072,16 +965,7 @@ mod tests {
         let mut core = Core::<FakeEngine>::default();
         let assign_volume = |core: &mut Core<FakeEngine>, token: u64, volume: f32| {
             core.command(
-                Command::Assign {
-                    entry_id: None,
-                    waiting_for_check: false,
-                    generation: token,
-                    id: Some(10),
-                    playback_token: token,
-                    mode: PlaybackMode::Playing,
-                    volume,
-                    parameters: PlaybackParameters::default(),
-                },
+                assign_cmd(token, token, Some(10), PlaybackMode::Playing, volume),
                 token,
             );
         };
@@ -1090,14 +974,7 @@ mod tests {
         assert!(core.player.is_none());
         core.command(Command::SetMuted(false), 0);
         assign_volume(&mut core, 1, 0.5);
-        core.command(
-            Command::Loaded {
-                generation: 1,
-                id: 10,
-                result: Ok(file(b"mp3")),
-            },
-            1,
-        );
+        core.command(loaded(1, 10, b"mp3"), 1);
         let engine = |core: &Core<FakeEngine>| core.player.as_ref().unwrap().snapshot.volume;
         assert_eq!(engine(&core).to_bits(), 0.5_f32.to_bits());
         core.command(Command::SetMuted(true), 1);
@@ -1146,20 +1023,8 @@ mod tests {
         let original = core.state.clone();
         for volume in [f32::NAN, f32::INFINITY, -0.01, 1.01] {
             assert!(
-                core.command(
-                    Command::Assign {
-                        entry_id: None,
-                        waiting_for_check: false,
-                        generation: 2,
-                        id: Some(20),
-                        playback_token: 2,
-                        mode: PlaybackMode::Stopped,
-                        volume,
-                        parameters: PlaybackParameters::default(),
-                    },
-                    2
-                )
-                .is_none()
+                core.command(assign_cmd(2, 2, Some(20), PlaybackMode::Stopped, volume), 2)
+                    .is_none()
             );
             assert_eq!(
                 core.state.error.as_deref(),
@@ -1207,16 +1072,7 @@ mod tests {
         assert_eq!(worker.generation(), 0);
         let first = worker.invalidate();
         assert!(worker.is_current(first));
-        worker.send(Command::Assign {
-            entry_id: None,
-            waiting_for_check: false,
-            generation: first,
-            id: Some(10),
-            playback_token: 100,
-            mode: PlaybackMode::Playing,
-            volume: 0.4,
-            parameters: PlaybackParameters::default(),
-        });
+        worker.send(assign_cmd(first, 100, Some(10), PlaybackMode::Playing, 0.4));
         assert_eq!(
             message(&mut feedback).await,
             Message::Download(Download {
@@ -1239,16 +1095,13 @@ mod tests {
         });
         assert!(!stale_path.exists());
         assert!(feedback.try_recv().is_err());
-        worker.send(Command::Assign {
-            entry_id: None,
-            waiting_for_check: false,
-            generation: current,
-            id: Some(20),
-            playback_token: 200,
-            mode: PlaybackMode::Playing,
-            volume: 0.2,
-            parameters: PlaybackParameters::default(),
-        });
+        worker.send(assign_cmd(
+            current,
+            200,
+            Some(20),
+            PlaybackMode::Playing,
+            0.2,
+        ));
         assert_eq!(
             message(&mut feedback).await,
             Message::Download(Download {
@@ -1277,16 +1130,7 @@ mod tests {
         );
         assert!(loaded_path.exists());
         let next = worker.invalidate();
-        worker.send(Command::Assign {
-            entry_id: None,
-            waiting_for_check: false,
-            generation: next,
-            id: Some(30),
-            playback_token: 300,
-            mode: PlaybackMode::Playing,
-            volume: 0.5,
-            parameters: PlaybackParameters::default(),
-        });
+        worker.send(assign_cmd(next, 300, Some(30), PlaybackMode::Playing, 0.5));
         assert_eq!(
             message(&mut feedback).await,
             Message::Download(Download {
@@ -1327,31 +1171,14 @@ mod tests {
     #[test]
     fn queue_edits_preserve_engine_counts_position_and_seek_but_new_entry_reloads() {
         let mut core = Core::<FakeEngine>::default();
-        let entry = crate::models::QueueEntryId::new(1).unwrap();
         let assign_entry = |core: &mut Core<FakeEngine>, entry_id, generation| {
             core.command(
-                Command::Assign {
-                    generation,
-                    entry_id: Some(entry_id),
-                    waiting_for_check: false,
-                    id: Some(10),
-                    playback_token: 1,
-                    mode: PlaybackMode::Playing,
-                    volume: 0.4,
-                    parameters: PlaybackParameters::default(),
-                },
+                assign_entry_cmd(generation, entry_id, false, 1, PlaybackMode::Playing, 0.4),
                 generation,
             )
         };
-        assert!(assign_entry(&mut core, entry, 1).is_some());
-        core.command(
-            Command::Loaded {
-                generation: 1,
-                id: 10,
-                result: Ok(file(b"mp3")),
-            },
-            1,
-        );
+        assert!(assign_entry(&mut core, 1, 1).is_some());
+        core.command(loaded(1, 10, b"mp3"), 1);
         core.command(
             Command::Seek {
                 expected_id: Some(10),
@@ -1369,7 +1196,7 @@ mod tests {
             "availability unavailable",
             "reimport rebound row",
         ] {
-            assert!(assign_entry(&mut core, entry, 1).is_none());
+            assert!(assign_entry(&mut core, 1, 1).is_none());
             let player = core.player.as_ref().unwrap();
             assert_eq!(
                 (player.loads, player.play_volumes.len(), player.seeks),
@@ -1383,7 +1210,7 @@ mod tests {
             );
             assert!(core.feedback.is_empty(), "{edit}");
         }
-        assert!(assign_entry(&mut core, crate::models::QueueEntryId::new(2).unwrap(), 2).is_none());
+        assert!(assign_entry(&mut core, 2, 2).is_none());
         let player = core.player.as_ref().unwrap();
         assert_eq!(
             (player.loads, player.play_volumes.len(), player.seeks),
@@ -1414,19 +1241,7 @@ mod tests {
                 );
                 assign(&mut core, 1, 1, 10, mode);
             } else {
-                core.command(
-                    Command::Assign {
-                        generation: 1,
-                        entry_id: None,
-                        waiting_for_check: false,
-                        id: None,
-                        playback_token: 1,
-                        mode,
-                        volume: 1.0,
-                        parameters: PlaybackParameters::default(),
-                    },
-                    1,
-                );
+                core.command(assign_cmd(1, 1, None, mode, 1.0), 1);
             }
             core.feedback.clear();
             let position = core.state.snapshot.position;
@@ -1436,21 +1251,10 @@ mod tests {
                 .map(|engine| (engine.loads, engine.play_volumes.len(), engine.seeks));
             // Insertion and completion of checks for other entries keep this assignment.
             for _ in 0..3 {
+                let volume = core.state.snapshot.volume;
                 assert!(
-                    core.command(
-                        Command::Assign {
-                            generation: 1,
-                            entry_id: None,
-                            waiting_for_check: false,
-                            id: current,
-                            playback_token: 1,
-                            mode,
-                            volume: core.state.snapshot.volume,
-                            parameters: PlaybackParameters::default(),
-                        },
-                        1
-                    )
-                    .is_none()
+                    core.command(assign_cmd(1, 1, current, mode, volume), 1)
+                        .is_none()
                 );
                 assert_eq!(core.state.snapshot.position, position);
                 assert_eq!(core.state.playback_token, 1);
@@ -1471,23 +1275,11 @@ mod tests {
     fn waiting_never_downloads_opens_engine_or_reports_and_paused_release_waits_for_play() {
         for release_mode in [PlaybackMode::Playing, PlaybackMode::Paused] {
             let mut core = Core::<FakeEngine>::default();
-            let mut assign_waiting = |mode, waiting_for_check| {
-                core.command(
-                    Command::Assign {
-                        generation: 1,
-                        entry_id: Some(crate::models::QueueEntryId::new(1).unwrap()),
-                        waiting_for_check,
-                        id: Some(10),
-                        playback_token: 10,
-                        mode,
-                        volume: 0.2,
-                        parameters: PlaybackParameters::default(),
-                    },
-                    1,
-                )
-            };
             for mode in [PlaybackMode::Playing, PlaybackMode::Paused, release_mode] {
-                assert!(assign_waiting(mode, true).is_none());
+                assert!(
+                    core.command(assign_entry_cmd(1, 1, true, 10, mode, 0.2), 1)
+                        .is_none()
+                );
             }
             assert!(core.player.is_none() && core.file.is_none() && core.feedback.is_empty());
             core.command(
@@ -1510,47 +1302,19 @@ mod tests {
                 1,
             );
             assert!(!path.exists() && core.player.is_none() && core.feedback.is_empty());
-            let released = core.command(
-                Command::Assign {
-                    generation: 1,
-                    entry_id: Some(crate::models::QueueEntryId::new(1).unwrap()),
-                    waiting_for_check: false,
-                    id: Some(10),
-                    playback_token: 10,
-                    mode: release_mode,
-                    volume: 0.2,
-                    parameters: PlaybackParameters::default(),
-                },
-                1,
-            );
+            let released = core.command(assign_entry_cmd(1, 1, false, 10, release_mode, 0.2), 1);
             assert_eq!(released.is_some(), release_mode == PlaybackMode::Playing);
             if release_mode == PlaybackMode::Paused {
                 assert!(core.player.is_none() && core.file.is_none() && core.feedback.is_empty());
                 assert!(
                     core.command(
-                        Command::Assign {
-                            generation: 1,
-                            entry_id: Some(crate::models::QueueEntryId::new(1).unwrap()),
-                            waiting_for_check: false,
-                            id: Some(10),
-                            playback_token: 10,
-                            mode: PlaybackMode::Playing,
-                            volume: 0.2,
-                            parameters: PlaybackParameters::default(),
-                        },
+                        assign_entry_cmd(1, 1, false, 10, PlaybackMode::Playing, 0.2),
                         1
                     )
                     .is_some()
                 );
             }
-            core.command(
-                Command::Loaded {
-                    generation: 1,
-                    id: 10,
-                    result: Ok(file(b"mp3")),
-                },
-                1,
-            );
+            core.command(loaded(1, 10, b"mp3"), 1);
             assert_eq!(core.feedback.pop_front(), Some(Message::Started(10)));
             assert_eq!(
                 (
@@ -1566,54 +1330,20 @@ mod tests {
     fn removing_waiting_entry_rejects_old_download_assignment_and_seek() {
         let mut core = Core::<FakeEngine>::default();
         core.command(
-            Command::Assign {
-                generation: 1,
-                entry_id: Some(crate::models::QueueEntryId::new(1).unwrap()),
-                waiting_for_check: true,
-                id: Some(10),
-                playback_token: 1,
-                mode: PlaybackMode::Playing,
-                volume: 0.3,
-                parameters: PlaybackParameters::default(),
-            },
+            assign_entry_cmd(1, 1, true, 1, PlaybackMode::Playing, 0.3),
             1,
         );
         assert!(
             core.command(
-                Command::Assign {
-                    generation: 2,
-                    entry_id: Some(crate::models::QueueEntryId::new(2).unwrap()),
-                    waiting_for_check: false,
-                    id: Some(10),
-                    playback_token: 2,
-                    mode: PlaybackMode::Playing,
-                    volume: 0.3,
-                    parameters: PlaybackParameters::default(),
-                },
+                assign_entry_cmd(2, 2, false, 2, PlaybackMode::Playing, 0.3),
                 2
             )
             .is_some()
         );
-        core.command(
-            Command::Loaded {
-                generation: 2,
-                id: 10,
-                result: Ok(file(b"mp3")),
-            },
-            2,
-        );
+        core.command(loaded(2, 10, b"mp3"), 2);
         core.feedback.clear();
         core.command(
-            Command::Assign {
-                generation: 1,
-                entry_id: Some(crate::models::QueueEntryId::new(1).unwrap()),
-                waiting_for_check: true,
-                id: Some(10),
-                playback_token: 1,
-                mode: PlaybackMode::Paused,
-                volume: 0.9,
-                parameters: PlaybackParameters::default(),
-            },
+            assign_entry_cmd(1, 1, true, 1, PlaybackMode::Paused, 0.9),
             2,
         );
         core.command(

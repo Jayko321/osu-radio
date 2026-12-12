@@ -87,9 +87,7 @@ pub mod ffi {
         #[rust_name = "configure_memory"]
         fn configureMemory();
         #[rust_name = "configure_engine"]
-        fn configureEngine(engine: Pin<&mut QQmlApplicationEngine>, smoke: bool);
-        #[rust_name = "configure_probe"]
-        fn configureProbe(engine: Pin<&mut QQmlApplicationEngine>, gallery: bool);
+        fn configureEngine(engine: Pin<&mut QQmlApplicationEngine>);
         type LiveWindowMedia;
         #[rust_name = "connect_live_window"]
         #[must_use]
@@ -147,6 +145,12 @@ pub mod ffi {
 
 static CONTEXT: Mutex<Option<Arc<RuntimeContext>>> = Mutex::new(None);
 
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub struct RuntimeContext {
     pub handle: Handle,
     controllers: Mutex<Vec<AppController>>,
@@ -189,11 +193,7 @@ fn attach_window_media(hwnd: isize) {
                 controller.publish_system_media();
             }
         });
-        runtime
-            .window_media
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .attach = Some(task);
+        lock(&runtime.window_media).attach = Some(task);
     }
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let _ = (runtime, hwnd);
@@ -207,10 +207,7 @@ fn begin_window_media_detach() {
     let Some(runtime) = RuntimeContext::current() else {
         return;
     };
-    let mut media = runtime
-        .window_media
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut media = lock(&runtime.window_media);
     if media.detached.is_some() {
         return;
     }
@@ -224,6 +221,7 @@ fn begin_window_media_detach() {
         if let Some(attach) = attach {
             let _ = attach.await;
         }
+        #[cfg(feature = "smoke-probes")]
         if std::env::var_os("OSU_RADIO_QT_SMOKE_TEST").is_some()
             && std::env::var("OSU_RADIO_QT_PROBE_CASE")
                 .is_ok_and(|case| case.starts_with("system-media"))
@@ -239,10 +237,7 @@ fn begin_window_media_detach() {
 
 fn window_media_detached() -> bool {
     RuntimeContext::current().is_none_or(|runtime| {
-        runtime
-            .window_media
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        lock(&runtime.window_media)
             .detached
             .as_ref()
             .is_some_and(|done| done.load(Ordering::Acquire))
@@ -251,28 +246,17 @@ fn window_media_detached() -> bool {
 
 impl RuntimeContext {
     pub(crate) fn controllers(&self) -> Vec<AppController> {
-        self.controllers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        lock(&self.controllers).clone()
     }
+    #[must_use]
     pub fn current() -> Option<Arc<Self>> {
-        CONTEXT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        lock(&CONTEXT).clone()
     }
     pub fn retain(&self, controller: AppController) {
-        self.controllers
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(controller);
+        lock(&self.controllers).push(controller);
     }
     pub fn track(&self, task: JoinHandle<()>) {
-        let mut tasks = self
-            .tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut tasks = lock(&self.tasks);
         tasks.retain(|task| !task.is_finished());
         tasks.push(task);
     }
@@ -294,29 +278,13 @@ impl LiveRuntime {
             tasks: Mutex::new(Vec::new()),
             window_media: Mutex::new(WindowMedia::default()),
         });
-        *CONTEXT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(context.clone());
+        *lock(&CONTEXT) = Some(context.clone());
         Ok(Self { runtime, context })
     }
     pub fn shutdown(self) {
-        *CONTEXT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        let controllers = std::mem::take(
-            &mut *self
-                .context
-                .controllers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        let tasks = std::mem::take(
-            &mut *self
-                .context
-                .tasks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        *lock(&CONTEXT) = None;
+        let controllers = std::mem::take(&mut *lock(&self.context.controllers));
+        let tasks = std::mem::take(&mut *lock(&self.context.tasks));
         self.runtime.block_on(async {
             for controller in controllers {
                 controller.shutdown().await;
@@ -349,6 +317,18 @@ mod tests {
         }
     }
 
+    fn wait_until(live: &LiveRuntime, mut predicate: impl FnMut() -> bool) {
+        live.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !predicate() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        });
+    }
+
     fn early_detach_waits_for_pending_attach(live: &LiveRuntime, context: &RuntimeContext) {
         let (release_attach, blocked_attach) = tokio::sync::oneshot::channel();
         context.window_media.lock().unwrap().attach = Some(context.handle.spawn(async move {
@@ -358,15 +338,7 @@ mod tests {
         assert!(!window_media_detached());
         begin_window_media_detach();
         release_attach.send(()).unwrap();
-        live.runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while !window_media_detached() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-        });
+        wait_until(live, window_media_detached);
         begin_window_media_detach();
         assert!(window_media_detached());
     }
@@ -379,15 +351,7 @@ mod tests {
         assert!(Arc::ptr_eq(&context, &live.context));
 
         let finished = context.handle.spawn(async {});
-        live.runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while !finished.is_finished() {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
-        });
+        wait_until(&live, || finished.is_finished());
         context.track(finished);
         let controller_stopped = Arc::new(AtomicBool::new(false));
         let controller_guard = Dropped(controller_stopped.clone());

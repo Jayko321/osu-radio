@@ -1,11 +1,13 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::float_cmp)]
 #![allow(
     clippy::arithmetic_side_effects,
     clippy::as_conversions,
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
     clippy::cast_sign_loss,
-    clippy::indexing_slicing
+    clippy::expect_used,
+    clippy::float_cmp,
+    clippy::indexing_slicing,
+    clippy::unwrap_used
 )]
 use super::*;
 
@@ -21,13 +23,9 @@ impl Headless {
         let (mixer, output) =
             rodio::mixer::mixer(2.try_into().unwrap(), 44_100.try_into().unwrap());
         Self {
-            player: Player::with_output(mixer, None),
+            player: Player::with_output(mixer, None, Arc::default()),
             output,
         }
-    }
-
-    fn command<T>(&mut self, command: impl FnOnce(&mut Player) -> T) -> T {
-        command(&mut self.player)
     }
 
     fn consume(&mut self, samples: usize) -> Vec<f32> {
@@ -41,6 +39,14 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+fn has_audio(samples: &[f32]) -> bool {
+    samples.iter().any(|sample| sample.abs() > 0.01)
+}
+
+fn is_silent(samples: &[f32]) -> bool {
+    samples.iter().all(|sample| *sample == 0.0)
+}
+
 #[test]
 fn osu_formats_and_extensionless_files_decode_real_audio() {
     for name in AUDIO_FIXTURES {
@@ -51,7 +57,7 @@ fn osu_formats_and_extensionless_files_decode_real_audio() {
         assert_eq!(decoder.sample_rate(), 44_100.try_into().unwrap());
         let samples: Vec<_> = decoder.by_ref().collect();
         assert!(samples.len() > 100_000);
-        assert!(samples.iter().any(|sample| sample.abs() > 0.01));
+        assert!(has_audio(&samples));
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::copy(fixture(name), file.path()).unwrap();
         assert!(Player::decode(file.path()).unwrap().count() > 100_000);
@@ -63,16 +69,11 @@ fn pause_resume_stop_eof_and_replay() {
     let mut test = Headless::new();
     assert_eq!(test.player.snapshot(), Snapshot::default());
     assert!(matches!(test.player.play(), Err(PlayerError::Empty)));
-    test.command(|player| player.load(fixture("cbr.mp3")))
-        .unwrap();
+    test.player.load(fixture("cbr.mp3")).unwrap();
     assert_eq!(test.player.snapshot().state, PlayerState::Paused);
-    assert!(test.consume(1000).iter().all(|sample| *sample == 0.0));
+    assert!(is_silent(&test.consume(1000)));
     test.player.play().unwrap();
-    assert!(
-        test.consume(10_000)
-            .iter()
-            .any(|sample| sample.abs() > 0.01)
-    );
+    assert!(has_audio(&test.consume(10_000)));
     assert!(test.player.snapshot().position > Duration::ZERO);
     test.player.pause().unwrap();
     test.consume(1000); // the callback observes pause within 5 ms
@@ -83,23 +84,19 @@ fn pause_resume_stop_eof_and_replay() {
     test.player.play().unwrap();
     test.consume(10_000);
     assert!(test.player.snapshot().position > paused.position);
-    test.command(Player::stop).unwrap();
+    test.player.stop().unwrap();
     assert_eq!(test.player.snapshot().state, PlayerState::Stopped);
     assert_eq!(test.player.snapshot().position, Duration::ZERO);
-    test.command(Player::play).unwrap();
+    test.player.play().unwrap();
     test.consume(200_000);
     assert_eq!(test.player.snapshot().state, PlayerState::Ended);
     assert_eq!(
         test.player.snapshot().position,
         test.player.snapshot().duration.unwrap()
     );
-    test.command(Player::play).unwrap();
+    test.player.play().unwrap();
     assert_eq!(test.player.snapshot().state, PlayerState::Playing);
-    assert!(
-        test.consume(10_000)
-            .iter()
-            .any(|sample| sample.abs() > 0.01)
-    );
+    assert!(has_audio(&test.consume(10_000)));
 }
 
 #[test]
@@ -108,30 +105,26 @@ fn seeks_forward_backward_paused_and_after_eof() {
         let mut test = Headless::new();
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::copy(fixture(name), file.path()).unwrap();
-        test.command(|player| player.load(file.path())).unwrap();
-        test.command(|player| player.seek(Duration::from_millis(900)))
-            .unwrap();
+        test.player.load(file.path()).unwrap();
+        test.player.seek(Duration::from_millis(900)).unwrap();
         assert_eq!(test.player.snapshot().state, PlayerState::Paused);
         assert_eq!(test.player.snapshot().position, Duration::from_millis(900));
         test.player.play().unwrap();
         test.consume(3000);
-        test.command(|player| player.seek(Duration::from_millis(200)))
-            .unwrap();
+        test.player.seek(Duration::from_millis(200)).unwrap();
         assert_eq!(test.player.snapshot().state, PlayerState::Playing);
         assert!(test.player.snapshot().position < Duration::from_millis(300));
         test.consume(200_000);
         assert_eq!(test.player.snapshot().state, PlayerState::Ended);
-        test.command(|player| player.seek(Duration::from_millis(500)))
-            .unwrap();
+        test.player.seek(Duration::from_millis(500)).unwrap();
         assert_eq!(test.player.snapshot().state, PlayerState::Paused);
         assert_eq!(test.player.snapshot().position, Duration::from_millis(500));
-        test.command(|player| player.seek(Duration::from_secs(100)))
-            .unwrap();
+        test.player.seek(Duration::from_secs(100)).unwrap();
         assert_eq!(
             test.player.snapshot().position,
             test.player.snapshot().duration.unwrap()
         );
-        test.command(Player::play).unwrap();
+        test.player.play().unwrap();
         assert_eq!(test.player.snapshot().state, PlayerState::Playing);
         assert!(test.player.snapshot().position < Duration::from_millis(100));
     }
@@ -144,7 +137,7 @@ fn failed_open_decode_and_seek_preserve_current_track() {
     let dir = tempfile::tempdir().unwrap();
     let current = dir.path().join("current");
     std::fs::copy(fixture("cbr.mp3"), &current).unwrap();
-    test.command(|player| player.load(&current)).unwrap();
+    test.player.load(&current).unwrap();
     test.player.play().unwrap();
     test.consume(10_000);
     let before = test.player.snapshot();
@@ -179,27 +172,18 @@ fn volume_is_validated_applied_and_retained_on_replacement() {
         assert_eq!(test.player.snapshot().volume, 1.0);
     }
     test.player.set_volume(0.0).unwrap();
-    test.command(|player| player.load(fixture("cbr.mp3")))
-        .unwrap();
+    test.player.load(fixture("cbr.mp3")).unwrap();
     test.player.play().unwrap();
-    assert!(test.consume(10_000).iter().all(|sample| *sample == 0.0));
+    assert!(is_silent(&test.consume(10_000)));
     test.player.set_volume(0.5).unwrap();
-    assert!(
-        test.consume(10_000)
-            .iter()
-            .any(|sample| sample.abs() > 0.01)
-    );
+    assert!(has_audio(&test.consume(10_000)));
     for name in AUDIO_FIXTURES {
-        test.command(|player| player.load(fixture(name))).unwrap();
+        test.player.load(fixture(name)).unwrap();
         assert_eq!(test.player.snapshot().volume, 0.5);
         assert_eq!(test.player.snapshot().state, PlayerState::Paused);
         assert_eq!(test.player.snapshot().position, Duration::ZERO);
         test.player.play().unwrap();
-        assert!(
-            test.consume(10_000)
-                .iter()
-                .any(|sample| sample.abs() > 0.01)
-        );
+        assert!(has_audio(&test.consume(10_000)));
     }
 }
 
@@ -288,7 +272,7 @@ fn finish(test: &mut Headless) -> Vec<f32> {
         output.extend(test.consume(882));
         if test.player.snapshot().state == PlayerState::Ended {
             let ended = test.player.snapshot();
-            assert!(test.consume(5000).iter().all(|sample| *sample == 0.0));
+            assert!(is_silent(&test.consume(5000)));
             assert_eq!(test.player.snapshot(), ended);
             return output;
         }
@@ -427,10 +411,7 @@ fn invalid_speed_is_atomic_and_short_dsp_tail_is_not_lost() {
             let samples: Vec<_> = stream.by_ref().collect();
             let expected = (f64::from(frames) / f64::from(speed)).ceil() as usize;
             assert_eq!(samples.len(), expected, "{frames} at {speed}");
-            assert!(
-                samples.iter().any(|s| s.abs() > 0.01),
-                "short signal vanished"
-            );
+            assert!(has_audio(&samples), "short signal vanished");
             assert!(
                 samples[samples.len().saturating_sub(64)..]
                     .iter()

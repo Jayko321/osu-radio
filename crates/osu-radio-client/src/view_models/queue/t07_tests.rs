@@ -1,7 +1,7 @@
 use super::tests::{assignment, queue_entry};
 use super::*;
 #[cfg(unix)]
-use crate::controller::tests::queue_row;
+use crate::controller::tests::queue_item;
 use crate::controller::{
     AppCommand,
     tests::{controller, track},
@@ -10,6 +10,7 @@ use crate::models::{AudioModsProfile, QueueAvailability, QueueEntryId, QueueStat
 #[cfg(unix)]
 use crate::models::{QueueItemRef, QueuePlacement};
 use std::sync::Arc;
+use std::time::Duration;
 
 fn id(value: i64) -> QueueEntryId {
     QueueEntryId::new(value).unwrap()
@@ -21,6 +22,8 @@ fn snapshot(entries: Vec<QueueEntry>, revision: u64) -> QueueState {
         history_len: 1,
         mode: PlaybackMode::Paused,
         waiting_for_check: false,
+        shuffle: false,
+        repeat: crate::models::RepeatMode::Off,
         revision,
         playback_token: 10,
     }
@@ -48,7 +51,7 @@ fn full_projection_keeps_history_missing_ids_captions_and_order_on_errors() {
     entries.get_mut(0).unwrap().availability = QueueAvailability::Unavailable;
     entries.get_mut(2).unwrap().availability = QueueAvailability::Checking;
     state.queue_loaded(0, Ok(snapshot(entries, 1)));
-    let confirmed = state.upcoming.view.clone();
+    let confirmed = state.upcoming.project_view(&state.tracks);
     assert_eq!(
         confirmed
             .entries
@@ -77,12 +80,12 @@ fn full_projection_keeps_history_missing_ids_captions_and_order_on_errors() {
     );
     assert!(state.media.queue.is_empty(), "GET alone creates no demand");
     state.queue_loaded(0, Err("GET failed".into()));
-    assert_eq!(state.upcoming.view.entries, confirmed.entries);
     assert_eq!(
-        state.upcoming.view.current_entry_id,
-        confirmed.current_entry_id
+        state.upcoming.project_view(&state.tracks).entries,
+        confirmed.entries
     );
-    assert_eq!(state.upcoming.view.message, "GET failed");
+    assert_eq!(state.upcoming.current_entry_id, confirmed.current_entry_id);
+    assert_eq!(state.upcoming.message, "GET failed");
 }
 
 #[test]
@@ -155,8 +158,7 @@ async fn paused_recovery_preserves_library_and_playlist_selection_and_rejects_wa
     assert_eq!(
         state
             .player
-            .selected_track
-            .as_ref()
+            .selected_track(&state.tracks)
             .unwrap()
             .audio_source_id,
         2
@@ -171,7 +173,7 @@ async fn paused_recovery_preserves_library_and_playlist_selection_and_rejects_wa
     }
     assert!(state.player.commands.is_empty() && state.player.pending_start.is_none());
     assert_eq!(state.discord.current_token(), None);
-    assert!(state.library.last_played.is_empty());
+    assert!(!state.tracks.has_last_played(99));
     restored.revision += 1;
     restored.waiting_for_check = false;
     restored.availability = Some(QueueAvailability::Available);
@@ -215,10 +217,10 @@ async fn reimport_queue_rebinding_keeps_assignment_source_date_volume_and_genera
     launch.availability = Some(QueueAvailability::Checking);
     state.apply_assignment(launch);
     assert_eq!(
-        state.upcoming.view.entries.get(1).unwrap().audio_source_id,
+        state.upcoming.entries.get(1).unwrap().audio_source_id,
         Some(99)
     );
-    let current = state.player.current_track.as_ref().unwrap();
+    let current = state.player.current_track(&state.tracks).unwrap();
     assert_eq!(
         (
             current.audio_source_id,
@@ -228,7 +230,7 @@ async fn reimport_queue_rebinding_keeps_assignment_source_date_volume_and_genera
         (7, Some(100), Some(23))
     );
     assert_eq!(state.playback.as_ref().unwrap().generation(), generation);
-    assert!(!state.library.last_played.contains_key(&99));
+    assert!(!state.tracks.has_last_played(99));
     state.playback.take().unwrap().shutdown();
 }
 
@@ -247,8 +249,9 @@ async fn mixed_queue_commands_are_serial_and_errors_and_noops_keep_confirmed_sta
     state.playback = Some(worker);
     state.downloads = Some(downloads);
     state.player.assignment = Some(assignment(1, 10, 7, PlaybackMode::Paused));
-    state.upcoming.view.entries = vec![queue_row(track(42), 3)].into();
-    let confirmed = state.upcoming.view.entries.clone();
+    let row = queue_item(&mut state, track(42), 3);
+    state.upcoming.entries = vec![row];
+    let confirmed = state.upcoming.entries.clone();
     let actions = [
         QueueAction::Insert {
             items: vec![
@@ -338,7 +341,7 @@ async fn mixed_queue_commands_are_serial_and_errors_and_noops_keep_confirmed_sta
     for action in actions {
         state.command(AppCommand::Queue(action));
     }
-    assert!(state.upcoming.view.busy);
+    assert!(state.upcoming.busy);
     for index in 0..8 {
         state.start_playback_command();
         state.start_playback_command();
@@ -348,13 +351,12 @@ async fn mixed_queue_commands_are_serial_and_errors_and_noops_keep_confirmed_sta
             .unwrap()
             .unwrap();
         state.complete(completed);
-        assert_eq!(state.upcoming.view.entries, confirmed);
+        assert_eq!(state.upcoming.entries, confirmed);
         assert_eq!(state.player.assignment.as_ref().unwrap().playback_token, 10);
         if index == 0 {
             assert!(
                 state
                     .upcoming
-                    .view
                     .operation_error
                     .as_ref()
                     .unwrap()
@@ -362,7 +364,7 @@ async fn mixed_queue_commands_are_serial_and_errors_and_noops_keep_confirmed_sta
             );
         }
     }
-    assert!(!state.upcoming.view.busy && state.upcoming.view.operation_error.is_none());
+    assert!(!state.upcoming.busy && state.upcoming.operation_error.is_none());
     server.await.unwrap();
     state.playback.take().unwrap().shutdown();
     state.session.take().unwrap().shutdown().await.unwrap();
@@ -380,7 +382,8 @@ async fn successful_noop_refreshes_open_panel_and_close_discards_its_late_get() 
     state.session = Some(session);
     state.player.assignment = Some(assignment(1, 10, 7, PlaybackMode::Paused));
     state.upcoming.open = true;
-    state.upcoming.view.entries = vec![queue_row(track(7), 1)].into();
+    let row = queue_item(&mut state, track(7), 1);
+    state.upcoming.entries = vec![row];
     let (entered, ready) = tokio::sync::oneshot::channel();
     let (release, held) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
@@ -414,14 +417,14 @@ async fn successful_noop_refreshes_open_panel_and_close_discards_its_late_get() 
         .await
         .unwrap()
         .unwrap();
-    assert!(state.upcoming.view.loading);
+    assert!(state.upcoming.loading);
     let request = state.upcoming.request;
     state.set_queue_visible(false);
     release.send(()).unwrap();
     server.await.unwrap();
     while state.tasks.join_next().await.is_some() {}
     state.queue_loaded(request, Ok(snapshot(Vec::new(), 2)));
-    assert_eq!(state.upcoming.view.entries.len(), 1);
+    assert_eq!(state.upcoming.entries.len(), 1);
     assert_eq!(state.player.assignment.as_ref().unwrap().revision, 1);
     state.session.take().unwrap().shutdown().await.unwrap();
 }
@@ -555,8 +558,7 @@ async fn first_paused_playlist_assignment_keeps_the_selected_item() {
     assert_eq!(
         state
             .player
-            .selected_track
-            .as_ref()
+            .selected_track(&state.tracks)
             .unwrap()
             .audio_source_id,
         2
@@ -591,7 +593,7 @@ fn waiting_toggle_uses_server_intention_before_worker_has_a_local_source() {
     let presentation =
         state
             .player
-            .presentation(None, true, true, true, AudioModsProfile::default());
+            .presentation(None, None, true, true, true, AudioModsProfile::default());
     assert!(
         presentation.waiting_for_check
             && !presentation.can_seek

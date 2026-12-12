@@ -382,7 +382,7 @@ mod tests {
     #[test]
     fn other_startup_lines_are_not_mistaken_for_the_address() {
         assert_eq!(
-            parse_ready_line("GET http://127.0.0.1:3000/api/beatmap-sets returns every set."),
+            parse_ready_line("GET http://127.0.0.1:3000/api/tracks returns every track."),
             None
         );
         assert_eq!(

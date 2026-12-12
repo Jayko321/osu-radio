@@ -9,7 +9,8 @@
     )
 )]
 //! Qt bridge and runtime glue. Shared application behavior lives in osu-radio-client.
-pub mod bridge;
+#[cfg(feature = "smoke-probes")]
+pub mod probe_ffi;
 pub mod runtime;
 mod tray;
 

@@ -11,7 +11,7 @@ workspace = true
 default = ["sqlite", "docs"]
 sqlite = ["radio-services/sqlite"]
 postgres = ["radio-services/postgres"]
-docs = ["dep:utoipa", "dep:utoipa-axum", "dep:utoipa-scalar"]
+docs = ["dep:utoipa", "dep:utoipa-axum", "dep:utoipa-scalar", "radio-protocol/openapi"]
 
 [dependencies]
 anyhow.workspace = true
@@ -19,6 +19,7 @@ axum = { version = "0.8" }
 futures-util = "0.3"
 dotenvy.workspace = true
 radio-core = { path = "../../crates/radio-core/" }
+radio-protocol = { path = "../../crates/radio-protocol" }
 radio-services = { path = "../../crates/radio-services/", default-features = false }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"

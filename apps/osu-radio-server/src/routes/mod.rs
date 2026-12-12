@@ -1,6 +1,5 @@
 pub(crate) mod audio_mods;
 pub(crate) mod audio_settings;
-pub(crate) mod beatmap_sets;
 pub(crate) mod folder_selection;
 pub(crate) mod media;
 pub(crate) mod playback;
@@ -9,175 +8,82 @@ pub(crate) mod tracks;
 pub(crate) mod user_data;
 
 use axum::Router;
+use serde::Serialize;
 
 use crate::state::AppState;
 
-/// Kept in lockstep with the `docs` variant below: a route added to one belongs in both.
-#[cfg(not(feature = "docs"))]
-pub(crate) fn router(state: AppState) -> Router {
-    use axum::routing::{get, patch, post};
-
-    Router::new()
-        .route("/api/beatmaps/{id}/cover", get(media::cover))
-        .route("/api/audio-sources/{id}/duration", get(media::duration))
-        .route("/api/audio-sources/{id}/audio", get(media::audio))
-        .route("/api/tracks", get(tracks::list_tracks))
-        .route(
-            "/api/playlists",
-            get(playlists::list).post(playlists::create),
-        )
-        .route(
-            "/api/playlists/{id}",
-            get(playlists::get)
-                .patch(playlists::rename)
-                .delete(playlists::delete),
-        )
-        .route("/api/playlists/{id}/items", post(playlists::add_items))
-        .route(
-            "/api/playlists/{id}/items/{item_id}",
-            axum::routing::delete(playlists::remove_item),
-        )
-        .route("/api/playlists/{id}/play", post(playlists::play))
-        .route("/api/playlists/{id}/queue", post(playlists::append_queue))
-        .route(
-            "/api/playlists/{id}/cover",
-            get(playlists::get_cover)
-                .put(playlists::put_cover)
-                .delete(playlists::delete_cover)
-                .layer(axum::extract::DefaultBodyLimit::max(
-                    radio_services::MAX_PLAYLIST_COVER_BYTES,
-                )),
-        )
-        .route(
-            "/api/queue",
-            get(playback::get_queue).delete(playback::clear_queue),
-        )
-        .route("/api/queue/items", post(playback::append_items))
-        .route(
-            "/api/queue/items/{entry_id}/play",
-            post(playback::play_entry),
-        )
-        .route(
-            "/api/queue/items/{entry_id}",
-            patch(playback::move_entry).delete(playback::remove_entry),
-        )
-        .route(
-            "/api/queue/upcoming",
-            axum::routing::delete(playback::clear_upcoming),
-        )
-        .route("/api/playback", get(playback::get_playback))
-        .route("/api/playback/events", get(playback::events))
-        .route("/api/playback/commands", post(playback::command))
-        .route("/api/beatmap-sets", get(beatmap_sets::list_beatmap_sets))
-        .route("/api/user-data", get(user_data::get_user_data))
-        .route(
-            "/api/user-data/audio-mods",
-            get(audio_mods::get).patch(audio_mods::patch),
-        )
-        .route(
-            "/api/audio-sources/{id}/mods",
-            axum::routing::put(audio_mods::put).delete(audio_mods::delete),
-        )
-        .route(
-            "/api/user-data/audio-settings",
-            get(audio_settings::get).patch(audio_settings::patch),
-        )
-        .route(
-            "/api/audio-sources/{id}/volume",
-            axum::routing::put(audio_settings::put_volume).delete(audio_settings::delete_volume),
-        )
-        .route(
-            "/api/user-data/osu-folders/discover",
-            post(folder_selection::discover),
-        )
-        .route(
-            "/api/user-data/osu-folders/metadata",
-            post(folder_selection::metadata),
-        )
-        .route(
-            "/api/user-data/osu-folders/import",
-            post(folder_selection::import),
-        )
-        .route(
-            "/api/user-data/osu-folders/{id}/import",
-            post(folder_selection::reimport),
-        )
-        .route(
-            "/api/user-data/osu-folders",
-            get(user_data::list_osu_folders).post(user_data::register_osu_folder),
-        )
-        .route(
-            "/api/user-data/osu-folders/{id}",
-            patch(user_data::update_osu_folder).delete(user_data::remove_osu_folder),
-        )
-        .with_state(state)
+pub(super) fn ndjson_line<T: Serialize>(value: &T) -> Result<String, serde_json::Error> {
+    serde_json::to_string(value).map(|mut json| {
+        json.push('\n');
+        json
+    })
 }
 
-#[cfg(feature = "docs")]
-pub(crate) fn router(state: AppState) -> Router {
-    use utoipa::OpenApi;
-    use utoipa_axum::{router::OpenApiRouter, routes};
-    use utoipa_scalar::{Scalar, Servable};
+macro_rules! api_routes {
+    ($( $path:literal => [ $( $method:ident : $handler:path ),+ $(,)? ] ),+ $(,)?) => {
+        #[cfg(not(feature = "docs"))]
+        pub(crate) fn router(state: AppState) -> Router {
+            Router::new()
+                $( .route($path, axum::routing::MethodRouter::new() $( .$method($handler) )+) )+
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    radio_services::MAX_PLAYLIST_COVER_BYTES,
+                ))
+                .with_state(state)
+        }
 
-    use crate::docs::{ApiDoc, SCALAR_PATH};
+        #[cfg(feature = "docs")]
+        pub(crate) fn router(state: AppState) -> Router {
+            use utoipa::OpenApi;
+            use utoipa_axum::{router::OpenApiRouter, routes};
+            use utoipa_scalar::{Scalar, Servable};
 
-    let (router, api) = OpenApiRouter::with_openapi(ApiDoc::openapi())
-        .routes(routes!(beatmap_sets::list_beatmap_sets))
-        .routes(routes!(tracks::list_tracks))
-        .routes(routes!(playlists::list, playlists::create))
-        .routes(routes!(
-            playlists::get,
-            playlists::rename,
-            playlists::delete
-        ))
-        .routes(routes!(playlists::add_items))
-        .routes(routes!(playlists::remove_item))
-        .routes(routes!(playlists::play))
-        .routes(routes!(playlists::append_queue))
-        .routes(routes!(
-            playlists::get_cover,
-            playlists::put_cover,
-            playlists::delete_cover
-        ))
-        .routes(routes!(playback::get_queue, playback::clear_queue))
-        .routes(routes!(playback::append_items))
-        .routes(routes!(playback::play_entry))
-        .routes(routes!(playback::move_entry, playback::remove_entry))
-        .routes(routes!(playback::clear_upcoming))
-        .routes(routes!(playback::get_playback))
-        .routes(routes!(playback::events))
-        .routes(routes!(playback::command))
-        .routes(routes!(media::cover))
-        .routes(routes!(media::duration))
-        .routes(routes!(media::audio))
-        .routes(routes!(user_data::get_user_data))
-        .routes(routes!(audio_mods::get, audio_mods::patch))
-        .routes(routes!(audio_mods::put, audio_mods::delete))
-        .routes(routes!(audio_settings::get, audio_settings::patch))
-        .routes(routes!(
-            audio_settings::put_volume,
-            audio_settings::delete_volume
-        ))
-        .routes(routes!(folder_selection::discover))
-        .routes(routes!(folder_selection::metadata))
-        .routes(routes!(folder_selection::import))
-        .routes(routes!(folder_selection::reimport))
-        .routes(routes!(
-            user_data::list_osu_folders,
-            user_data::register_osu_folder
-        ))
-        .routes(routes!(
-            user_data::update_osu_folder,
-            user_data::remove_osu_folder
-        ))
-        .with_state(state)
-        .split_for_parts();
+            use crate::docs::{ApiDoc, SCALAR_PATH};
 
-    router
-        .merge(Scalar::with_url(SCALAR_PATH, api))
-        .layer(axum::extract::DefaultBodyLimit::max(
-            radio_services::MAX_PLAYLIST_COVER_BYTES,
-        ))
+            let (router, api) = OpenApiRouter::with_openapi(ApiDoc::openapi())
+                $( .routes(routes!($( $handler ),+)) )+
+                .with_state(state)
+                .split_for_parts();
+
+            router
+                .merge(Scalar::with_url(SCALAR_PATH, api))
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    radio_services::MAX_PLAYLIST_COVER_BYTES,
+                ))
+        }
+    };
+}
+
+api_routes! {
+    "/api/tracks" => [get: tracks::list_tracks],
+    "/api/beatmaps/{id}/cover" => [get: media::cover],
+    "/api/audio-sources/{id}/duration" => [get: media::duration],
+    "/api/audio-sources/{id}/audio" => [get: media::audio],
+    "/api/audio-sources/{id}/mods" => [put: audio_mods::put, delete: audio_mods::delete],
+    "/api/audio-sources/{id}/volume" => [put: audio_settings::put_volume, delete: audio_settings::delete_volume],
+    "/api/playlists" => [get: playlists::list, post: playlists::create],
+    "/api/playlists/{id}" => [get: playlists::get, patch: playlists::rename, delete: playlists::delete],
+    "/api/playlists/{id}/items" => [post: playlists::add_items],
+    "/api/playlists/{id}/items/{item_id}" => [delete: playlists::remove_item],
+    "/api/playlists/{id}/play" => [post: playlists::play],
+    "/api/playlists/{id}/queue" => [post: playlists::append_queue],
+    "/api/playlists/{id}/cover" => [get: playlists::get_cover, put: playlists::put_cover, delete: playlists::delete_cover],
+    "/api/queue" => [get: playback::get_queue, delete: playback::clear_queue],
+    "/api/queue/items" => [post: playback::append_items],
+    "/api/queue/items/{entry_id}/play" => [post: playback::play_entry],
+    "/api/queue/items/{entry_id}" => [patch: playback::move_entry, delete: playback::remove_entry],
+    "/api/queue/upcoming" => [delete: playback::clear_upcoming],
+    "/api/playback" => [get: playback::get_playback],
+    "/api/playback/events" => [get: playback::events],
+    "/api/playback/commands" => [post: playback::command],
+    "/api/user-data" => [get: user_data::get_user_data],
+    "/api/user-data/audio-mods" => [get: audio_mods::get, patch: audio_mods::patch],
+    "/api/user-data/audio-settings" => [get: audio_settings::get, patch: audio_settings::patch],
+    "/api/user-data/osu-folders" => [get: user_data::list_osu_folders, post: user_data::register_osu_folder],
+    "/api/user-data/osu-folders/{id}" => [patch: user_data::update_osu_folder, delete: user_data::remove_osu_folder],
+    "/api/user-data/osu-folders/discover" => [post: folder_selection::discover],
+    "/api/user-data/osu-folders/metadata" => [post: folder_selection::metadata],
+    "/api/user-data/osu-folders/import" => [post: folder_selection::import],
+    "/api/user-data/osu-folders/{id}/import" => [post: folder_selection::reimport],
 }
 
 #[cfg(all(test, feature = "sqlite"))]
@@ -190,7 +96,6 @@ mod tests {
     use tower::ServiceExt;
 
     const API_ROUTES: &[(&str, &[&str])] = &[
-        ("/api/beatmap-sets", &["get"]),
         ("/api/tracks", &["get"]),
         ("/api/beatmaps/{id}/cover", &["get"]),
         ("/api/audio-sources/{id}/duration", &["get"]),
@@ -311,27 +216,8 @@ mod tests {
                 _ => {}
             }
         }
-        let response = router(crate::test_support::empty_state().await)
-            .oneshot(
-                Request::get(crate::docs::SCALAR_PATH)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let html = std::str::from_utf8(&body).unwrap();
-        let json = html
-            .split_once("type=\"application/json\">")
-            .unwrap()
-            .1
-            .split_once("</script>")
-            .unwrap()
-            .0;
-        let document: Value = serde_json::from_str(json).unwrap();
+        let document =
+            crate::test_support::openapi_document(crate::test_support::empty_state().await).await;
         assert_eq!(document["info"]["title"], "osu-radio");
         assert_eq!(document["info"]["version"], env!("CARGO_PKG_VERSION"));
         assert!(!document["info"]["description"].as_str().unwrap().is_empty());
@@ -360,13 +246,7 @@ mod tests {
             .collect();
         assert_eq!(
             tags,
-            BTreeSet::from([
-                "tracks",
-                "playback",
-                "playlists",
-                "beatmap-sets",
-                "user-data"
-            ])
+            BTreeSet::from(["tracks", "playback", "playlists", "user-data"])
         );
         check_references(&document, &document);
     }

@@ -1,9 +1,9 @@
 #![allow(clippy::indexing_slicing)]
 use super::*;
-use crate::controller::AppCommand;
+use crate::controller::{AppCommand, AppUpdate, Completed};
 #[cfg(unix)]
 use crate::models::{PlaybackAssignment, PlaybackCommand, PlaybackMode};
-use crate::view_models::TrackSort;
+use crate::view_models::{TrackSort, queue::PlaylistPlayback};
 
 fn playlist(id: i32) -> Playlist {
     Playlist {
@@ -56,7 +56,7 @@ fn recently_played_uses_each_playlist_difficulty_and_accepts_old_responses() {
     assert_eq!(
         state
             .playlists
-            .tracks
+            .project_tracks(&state.tracks)
             .iter()
             .map(|row| row.item_id)
             .collect::<Vec<_>>(),
@@ -79,7 +79,7 @@ fn recently_played_uses_each_playlist_difficulty_and_accepts_old_responses() {
     assert_eq!(
         state
             .playlists
-            .tracks
+            .project_tracks(&state.tracks)
             .iter()
             .map(|row| row.item_id)
             .collect::<Vec<_>>(),
@@ -93,11 +93,9 @@ fn separate_difficulties_selection_and_stale_responses_preserve_the_current_view
     state.replace_tracks(vec![crate::controller::tests::track(20)], true);
     install(&mut state, 7);
     assert_eq!(state.playlists.view.tracks().len(), 3);
-    assert_ne!(
-        state.playlists.tracks[0].subtitle,
-        state.playlists.tracks[1].subtitle
-    );
-    assert!(state.playlists.tracks[2].subtitle.contains("Unavailable"));
+    let projected = state.playlists.project_tracks(&state.tracks);
+    assert_ne!(projected[0].subtitle, projected[1].subtitle);
+    assert!(projected[2].subtitle.contains("Unavailable"));
     state.playlist_action(PlaylistAction::SelectItem(2));
     assert_eq!(state.playlists.view.selected_item_id, Some(2));
     assert!(
@@ -152,10 +150,11 @@ fn playlist_duration_notifications_work_outside_the_library_search_results() {
     );
     updates.lock().unwrap().clear();
     state.media_completed(ticket, None, Some(42_000), true);
-    assert_eq!(state.playlists.tracks[0].duration_label(), "00:42");
-    assert_eq!(state.playlists.tracks[1].duration_label(), "00:42");
-    assert!(state.playlists.tracks[0].subtitle.contains("Easy"));
-    assert!(state.playlists.tracks[1].subtitle.contains("Hard"));
+    let projected = state.playlists.project_tracks(&state.tracks);
+    assert_eq!(projected[0].duration_label(), "00:42");
+    assert_eq!(projected[1].duration_label(), "00:42");
+    assert!(projected[0].subtitle.contains("Easy"));
+    assert!(projected[1].subtitle.contains("Hard"));
     assert!(updates.lock().unwrap().iter().any(|event| {
         matches!(event, AppUpdate::PlaylistTrackChanged(track) if track.audio_source_id == 20 && track.duration_label() == "00:42")
     }));
@@ -199,10 +198,8 @@ fn recent_assignment_reorders_shared_audio_rows_and_late_playlist_dates_cannot_r
     );
     state.playlist_action(PlaylistAction::SelectItem(2));
     state
-        .playlists
         .tracks
-        .iter_mut()
-        .for_each(|track| track.duration = Some(std::time::Duration::from_secs(42)));
+        .set_duration(20, Some(std::time::Duration::from_secs(42)));
     let generation = state.media.generation;
     state.command(AppCommand::SetTrackSort(TrackSort::RecentlyListened));
     assert_eq!(
@@ -218,32 +215,28 @@ fn recent_assignment_reorders_shared_audio_rows_and_late_playlist_dates_cannot_r
             .collect::<Vec<_>>(),
         [3, 4, 1, 2]
     );
-    let mut started = crate::controller::tests::track(20);
-    started.last_played_at_ms = Some(100);
-    state.player.current_track = Some(started);
     updates.lock().unwrap().clear();
-    state.assignment_last_played();
+    state.record_last_played(20, 100);
     let active = state.playlists.view.active.as_ref().unwrap();
     assert_eq!(
         active.items.iter().map(|item| item.id).collect::<Vec<_>>(),
         [1, 2, 3, 4]
     );
+    let projected = state.playlists.project_tracks(&state.tracks);
     assert_eq!(
-        active
-            .items
+        projected
             .iter()
-            .map(|item| item.last_played_at_ms)
+            .map(|row| row.last_played_at_ms)
             .collect::<Vec<_>>(),
         [Some(100), Some(100), Some(3), Some(3)]
     );
-    assert_eq!(state.library.tracks[0].last_played_at_ms, Some(100));
+    assert_eq!(state.track(20).unwrap().last_played_at_ms, Some(100));
     assert_eq!(state.playlists.view.selected_item_id, Some(2));
     assert_eq!(state.media.generation, generation);
     assert!(
-        state
-            .playlists
-            .tracks
+        projected
             .iter()
+            .take(2)
             .all(|track| track.duration == Some(std::time::Duration::from_secs(42)))
     );
     let events = updates.lock().unwrap();
@@ -264,18 +257,17 @@ fn recent_assignment_reorders_shared_audio_rows_and_late_playlist_dates_cannot_r
     drop(events);
     state.install_playlist(incoming);
     assert_eq!(state.playlists.view.selected_item_id, Some(2));
+    let projected = state.playlists.project_tracks(&state.tracks);
     assert_eq!(
-        state
-            .playlists
-            .tracks
+        projected
             .iter()
             .take(2)
             .map(|track| track.last_played_at_ms)
             .collect::<Vec<_>>(),
         [Some(100), Some(100)]
     );
-    assert!(state.playlists.tracks[0].subtitle.contains("Easy"));
-    assert!(state.playlists.tracks[1].subtitle.contains("Hard"));
+    assert!(projected[0].subtitle.contains("Easy"));
+    assert!(projected[1].subtitle.contains("Hard"));
 }
 
 #[cfg(unix)]
@@ -399,21 +391,26 @@ fn volume_is_shared_across_difficulties_playlists_and_stale_detail_refreshes() {
     state.command(AppCommand::SetIndividualVolumeEnabled(true));
     install(&mut state, 7);
     state.command(AppCommand::SetVolume(0.1));
-    for item in &state.playlists.view.active.as_ref().unwrap().items[..2] {
-        assert_eq!(item.volume_percent, Some(10));
-    }
-    assert_eq!(state.playlists.tracks[0].volume_percent, Some(10));
-    assert_eq!(state.playlists.tracks[1].volume_percent, Some(10));
+    let projected = state.playlists.project_tracks(&state.tracks);
+    assert_eq!(projected[0].volume_percent, Some(10));
+    assert_eq!(projected[1].volume_percent, Some(10));
     state.playlist_action(PlaylistAction::SelectItem(2));
     state.command(AppCommand::SetVolume(0.3));
     install(&mut state, 8);
-    assert_eq!(state.playlists.tracks[0].volume_percent, Some(30));
-    assert_eq!(state.playlists.tracks[1].volume_percent, Some(30));
+    let projected = state.playlists.project_tracks(&state.tracks);
+    assert_eq!(projected[0].volume_percent, Some(30));
+    assert_eq!(projected[1].volume_percent, Some(30));
     state.playlist_action(PlaylistAction::SelectItem(3));
     state.command(AppCommand::SetVolume(0.9));
-    assert_eq!(state.playlists.tracks[2].volume_percent, None);
+    assert_eq!(
+        state.playlists.project_tracks(&state.tracks)[2].volume_percent,
+        None
+    );
     state.playlist_action(PlaylistAction::Select(None));
-    assert_eq!(state.library.tracks[0].volume_percent, Some(30));
+    assert_eq!(
+        state.library.project_tracks(&state.tracks)[0].volume_percent,
+        Some(30)
+    );
 }
 
 fn summary(id: i32, revision: Option<i64>) -> PlaylistSummary {
@@ -496,13 +493,13 @@ fn current_list_errors_keep_detail_but_deleted_active_playlist_clears_only_its_s
     assert_eq!(state.playlists.view.selected_item_id, Some(2));
     state.playlists.view.visible = true;
     let before = state.playlists.view.active.clone();
-    let rows = state.playlists.tracks.clone();
+    let rows = state.playlists.project_tracks(&state.tracks);
     state.playlist_event(PlaylistEvent::List {
         epoch: 5,
         result: Err("list unavailable".into()),
     });
     assert_eq!(state.playlists.view.active, before);
-    assert_eq!(state.playlists.tracks, rows);
+    assert_eq!(state.playlists.project_tracks(&state.tracks), rows);
     assert_eq!(state.playlists.view.message, "list unavailable");
     let mut next = summary(8, None);
     next.name = "Плейлист".into();
@@ -513,7 +510,10 @@ fn current_list_errors_keep_detail_but_deleted_active_playlist_clears_only_its_s
     assert_eq!(state.playlists.view.target_id, Some(8));
     assert_eq!(state.playlists.view.active_id, None);
     assert_eq!(state.playlists.view.selected_item_id, None);
-    assert!(state.playlists.tracks.is_empty() && state.playlists.view.active.is_none());
+    assert!(
+        state.playlists.project_tracks(&state.tracks).is_empty()
+            && state.playlists.view.active.is_none()
+    );
     assert_eq!(state.library.selected_id(), Some(99));
     state.playlist_action(PlaylistAction::Search("ПЛЕЙ".into()));
     assert_eq!(
@@ -590,7 +590,10 @@ async fn add_validation_and_created_renamed_deleted_results_preserve_library_sta
     assert!(state.playlists.view.editor_open);
     state.playlist_event(PlaylistEvent::Mutation(Ok(Mutation::Deleted(7))));
     assert!(!state.playlists.view.editor_open);
-    assert!(state.playlists.view.active.is_none() && state.playlists.tracks.is_empty());
+    assert!(
+        state.playlists.view.active.is_none()
+            && state.playlists.project_tracks(&state.tracks).is_empty()
+    );
     assert_eq!(
         state
             .playlists
@@ -1060,20 +1063,17 @@ fn selected_playlist_media_and_pending_detail_keep_independent_demand_and_durati
     assert_eq!(
         state
             .player
-            .selected_track
-            .as_ref()
+            .selected_track(&state.tracks)
             .unwrap()
             .audio_source_id,
         20
     );
+    let projected = state.playlists.project_tracks(&state.tracks);
     assert_eq!(
-        state.playlists.tracks[0].duration,
+        projected[0].duration,
         Some(std::time::Duration::from_secs(42))
     );
-    assert_eq!(
-        state.playlists.tracks[0].duration,
-        state.playlists.tracks[1].duration
-    );
+    assert_eq!(projected[0].duration, projected[1].duration);
     assert_ne!(
         state.playlists.view.active.as_ref().unwrap().items[0].id,
         state.playlists.view.active.as_ref().unwrap().items[1].id
@@ -1081,11 +1081,12 @@ fn selected_playlist_media_and_pending_detail_keep_independent_demand_and_durati
     state.request_media(20, true);
     state.set_visible_media(Vec::new());
     assert_eq!(state.media.queue.front().map(|(id, _)| *id), Some(20));
-    let previous = state.player.selected_track.clone();
+    let previous = state.player.selected_track(&state.tracks);
     updates.lock().unwrap().clear();
     state.playlist_action(PlaylistAction::Select(Some(8)));
     assert_eq!(
-        state.player.selected_track, previous,
+        state.player.selected_track(&state.tracks),
+        previous,
         "pending detail retains displayed selection"
     );
     assert!(
@@ -1108,7 +1109,7 @@ fn selected_playlist_media_and_pending_detail_keep_independent_demand_and_durati
         result: Ok(empty),
     });
     assert!(
-        state.player.selected_track.is_none(),
+        state.player.selected_track(&state.tracks).is_none(),
         "resolved empty detail clears selection"
     );
     assert!(
@@ -1161,7 +1162,7 @@ fn unicode_preferences_reorder_visible_items_keep_selection_and_unavailable_suff
         [1, 2, 3]
     );
     assert_eq!(
-        state.player.selected_track.as_ref().unwrap().subtitle,
+        state.player.selected_track(&state.tracks).unwrap().subtitle,
         "作家 | Missing · Unavailable"
     );
     assert!(
@@ -1173,11 +1174,9 @@ fn unicode_preferences_reorder_visible_items_keep_selection_and_unavailable_suff
     );
     // A response prepared before the local edit still uses the current display choices.
     state.install_playlist(detail);
-    assert_eq!(state.playlists.tracks.first().unwrap().title, "曲 1");
-    assert_eq!(
-        state.playlists.tracks.first().unwrap().subtitle,
-        "作家 | Easy"
-    );
+    let projected = state.playlists.project_tracks(&state.tracks);
+    assert_eq!(projected.first().unwrap().title, "曲 1");
+    assert_eq!(projected.first().unwrap().subtitle, "作家 | Easy");
 }
 
 #[cfg(unix)]

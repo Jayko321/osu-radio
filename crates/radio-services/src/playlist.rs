@@ -1,10 +1,10 @@
 use anyhow::Result;
 use image::{ImageDecoder, codecs::png::PngDecoder};
-use radio_db::Database;
 pub use radio_db::model::{Playlist, PlaylistItem, PlaylistSummary};
+use radio_db::{Database, Transaction};
 use std::{collections::HashMap, error::Error, fmt};
 
-use crate::{ListeningHistoryService, PlaybackAssignment, QueueService};
+use crate::{PlaybackAssignment, QueueService};
 
 pub const MAX_PLAYLIST_COVER_BYTES: usize = 2 * 1024 * 1024;
 
@@ -47,6 +47,12 @@ pub struct PlaylistService<'a> {
     pub(crate) database: &'a Database,
 }
 impl PlaylistService<'_> {
+    async fn begin_locked(&self) -> Result<Transaction> {
+        let transaction = self.database.begin().await?;
+        transaction.user_data().lock().await?;
+        Ok(transaction)
+    }
+
     pub async fn all(&self) -> Result<Vec<PlaylistSummary>> {
         let transaction = self.database.begin_read().await?;
         let result = transaction.playlists().all().await?;
@@ -56,20 +62,14 @@ impl PlaylistService<'_> {
 
     pub async fn get(&self, id: i32) -> Result<Option<Playlist>> {
         let transaction = self.database.begin_read().await?;
-        let mut result = transaction.playlists().get(id).await?;
-        if let Some(playlist) = &mut result {
-            ListeningHistoryService::fill_playlist(&transaction, playlist).await?;
-            crate::AudioSettingsService::fill_playlist(&transaction, playlist).await?;
-            crate::AudioModsService::fill_playlist(&transaction, playlist).await?;
-        }
+        let result = load_playlist_in(&transaction, id).await?;
         transaction.commit().await?;
         Ok(result)
     }
 
     pub async fn create(&self, name: &str) -> Result<PlaylistSummary> {
         let name = checked_name(name)?;
-        let transaction = self.database.begin().await?;
-        transaction.user_data().lock().await?;
+        let transaction = self.begin_locked().await?;
         let result = transaction.playlists().create(name).await?;
         transaction.commit().await?;
         Ok(result)
@@ -77,16 +77,11 @@ impl PlaylistService<'_> {
 
     pub async fn rename(&self, id: i32, name: &str) -> Result<PlaylistSummary> {
         let name = checked_name(name)?;
-        let transaction = self.database.begin().await?;
-        transaction.user_data().lock().await?;
+        let transaction = self.begin_locked().await?;
         if !transaction.playlists().rename(id, name).await? {
             return Err(PlaylistError::NotFound(id).into());
         }
-        let result = transaction
-            .playlists()
-            .summary(id)
-            .await?
-            .ok_or(PlaylistError::NotFound(id))?;
+        let result = summary_or_not_found(&transaction, id).await?;
         transaction.commit().await?;
         Ok(result)
     }
@@ -97,23 +92,17 @@ impl PlaylistService<'_> {
 
     pub async fn set_cover(&self, id: i32, png: &[u8]) -> Result<PlaylistSummary> {
         validate_cover(png)?;
-        let transaction = self.database.begin().await?;
-        transaction.user_data().lock().await?;
+        let transaction = self.begin_locked().await?;
         if !transaction.playlists().set_cover(id, png).await? {
             return Err(PlaylistError::NotFound(id).into());
         }
-        let result = transaction
-            .playlists()
-            .summary(id)
-            .await?
-            .ok_or(PlaylistError::NotFound(id))?;
+        let result = summary_or_not_found(&transaction, id).await?;
         transaction.commit().await?;
         Ok(result)
     }
 
     pub async fn clear_cover(&self, id: i32) -> Result<()> {
-        let transaction = self.database.begin().await?;
-        transaction.user_data().lock().await?;
+        let transaction = self.begin_locked().await?;
         if !transaction.playlists().clear_cover(id).await? {
             return Err(PlaylistError::NotFound(id).into());
         }
@@ -121,8 +110,7 @@ impl PlaylistService<'_> {
     }
 
     pub async fn delete(&self, id: i32) -> Result<()> {
-        let transaction = self.database.begin().await?;
-        transaction.user_data().lock().await?;
+        let transaction = self.begin_locked().await?;
         if !transaction.playlists().delete(id).await? {
             return Err(PlaylistError::NotFound(id).into());
         }
@@ -130,8 +118,7 @@ impl PlaylistService<'_> {
     }
 
     pub async fn add_items(&self, id: i32, beatmap_ids: &[i32]) -> Result<Playlist> {
-        let transaction = self.database.begin().await?;
-        transaction.user_data().lock().await?;
+        let transaction = self.begin_locked().await?;
         if transaction.playlists().get(id).await?.is_none() {
             return Err(PlaylistError::NotFound(id).into());
         }
@@ -169,21 +156,15 @@ impl PlaylistService<'_> {
                 }
             }
         }
-        let mut result = transaction
-            .playlists()
-            .get(id)
+        let result = load_playlist_in(&transaction, id)
             .await?
             .ok_or(PlaylistError::NotFound(id))?;
-        ListeningHistoryService::fill_playlist(&transaction, &mut result).await?;
-        crate::AudioSettingsService::fill_playlist(&transaction, &mut result).await?;
-        crate::AudioModsService::fill_playlist(&transaction, &mut result).await?;
         transaction.commit().await?;
         Ok(result)
     }
 
     pub async fn remove_item(&self, id: i32, item_id: i32) -> Result<()> {
-        let transaction = self.database.begin().await?;
-        transaction.user_data().lock().await?;
+        let transaction = self.begin_locked().await?;
         if transaction.playlists().get(id).await?.is_none() {
             return Err(PlaylistError::NotFound(id).into());
         }
@@ -195,8 +176,7 @@ impl PlaylistService<'_> {
 
     /// Append a complete playlist snapshot without changing the current launch.
     pub async fn append_to_queue(&self, id: i32) -> Result<PlaybackAssignment> {
-        let transaction = self.database.begin().await?;
-        transaction.user_data().lock().await?;
+        let transaction = self.begin_locked().await?;
         let playlist = transaction
             .playlists()
             .get(id)
@@ -208,8 +188,7 @@ impl PlaylistService<'_> {
     }
 
     pub async fn play(&self, id: i32, start_item_id: Option<i32>) -> Result<PlaybackAssignment> {
-        let transaction = self.database.begin().await?;
-        transaction.user_data().lock().await?;
+        let transaction = self.begin_locked().await?;
         let playlist = transaction
             .playlists()
             .get(id)
@@ -237,6 +216,22 @@ impl PlaylistService<'_> {
         transaction.commit().await?;
         Ok(result)
     }
+}
+
+async fn load_playlist_in(transaction: &Transaction, id: i32) -> Result<Option<Playlist>> {
+    let mut playlist = transaction.playlists().get(id).await?;
+    if let Some(playlist) = &mut playlist {
+        crate::fill_playlist_meta(transaction, playlist).await?;
+    }
+    Ok(playlist)
+}
+
+async fn summary_or_not_found(transaction: &Transaction, id: i32) -> Result<PlaylistSummary> {
+    transaction
+        .playlists()
+        .summary(id)
+        .await?
+        .ok_or_else(|| PlaylistError::NotFound(id).into())
 }
 
 fn checked_name(name: &str) -> Result<&str> {

@@ -176,7 +176,7 @@ onboarding, ограничение одним экземпляром, MPRIS, н�
    разделы [backend](../agent/backend.md), [frontend](../agent/frontend.md),
    [development](../agent/development.md), при необходимости
    [database](../agent/database.md) и инвентарь
-   [проверок](../agent/test-coverage.md).
+   проверок.
 
 Это крупные этапы; подробные карточки создаёт отдельный `$impl-tasks`.
 

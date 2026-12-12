@@ -31,13 +31,15 @@ pub async fn import_from_lazer_realm(realm_path: &Path) -> Result<Vec<ImportedBe
 }
 
 pub async fn import_snapshot_from_lazer_realm(realm_path: &Path) -> Result<ImportedSnapshot> {
-    let helper_path = select_helper(
+    import_snapshot_from_lazer_realm_with_helper(realm_path, default_helper_path()?).await
+}
+
+fn default_helper_path() -> Result<PathBuf> {
+    select_helper(
         env::var_os(HELPER_PATH_ENV),
         env::current_exe().ok().as_deref(),
         BUILT_HELPER_PATH,
-    )?;
-
-    import_snapshot_from_lazer_realm_with_helper(realm_path, helper_path).await
+    )
 }
 
 /// Runtime override, then the installed helper next to `current_exe`, then the build-time path.
@@ -88,12 +90,7 @@ pub async fn import_snapshot_from_lazer_realm_with_helper(
 }
 
 pub(crate) async fn count_beatmaps(realm_path: &Path) -> Result<usize> {
-    let helper_path = select_helper(
-        env::var_os(HELPER_PATH_ENV),
-        env::current_exe().ok().as_deref(),
-        BUILT_HELPER_PATH,
-    )?;
-    count_with_helper(realm_path, helper_path).await
+    count_with_helper(realm_path, default_helper_path()?).await
 }
 
 pub(crate) async fn count_with_helper(
@@ -150,26 +147,21 @@ async fn consume_records(
         Ok::<_, anyhow::Error>(message)
     });
 
-    let mut lines = BufReader::new(stdout).lines();
-    loop {
-        let line = match lines.next_line().await {
-            Ok(Some(line)) => line,
-            Ok(None) => break,
-            Err(error) => {
-                terminate_child(&mut child, &mut stderr_reader).await;
-                return Err(error).context("failed to read Realm helper stdout");
-            }
-        };
-
-        let record = match parse_lazer_line(&line) {
-            Ok(record) => record,
-            Err(error) => {
-                terminate_child(&mut child, &mut stderr_reader).await;
-                return Err(error);
-            }
-        };
-
-        consume(record);
+    let read_result = async {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Some(line) = lines
+            .next_line()
+            .await
+            .context("failed to read Realm helper stdout")?
+        {
+            consume(parse_lazer_line(&line)?);
+        }
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    if let Err(error) = read_result {
+        terminate_child(&mut child, &mut stderr_reader).await;
+        return Err(error);
     }
 
     let status = match child.wait().await {

@@ -32,6 +32,7 @@ fn icon_rgba() -> Vec<u8> {
 /// Registers the tray from the Qt thread once the main window exists. Platforms without a tray
 /// implementation never report one, so Close keeps closing the window.
 pub fn start(runtime: &RuntimeContext) {
+    #[cfg(feature = "smoke-probes")]
     // Probes must not register tray icons in the developer's session.
     if std::env::var_os("OSU_RADIO_QT_SMOKE_TEST").is_some() {
         return;

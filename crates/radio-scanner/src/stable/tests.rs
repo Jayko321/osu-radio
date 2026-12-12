@@ -1,9 +1,5 @@
 #![allow(clippy::inconsistent_digit_grouping)] // Database versions use YYYY_MM_DD.
-#![allow(
-    clippy::arithmetic_side_effects,
-    clippy::as_conversions,
-    clippy::float_cmp
-)]
+#![allow(clippy::arithmetic_side_effects, clippy::float_cmp)]
 
 use std::{fs, path::Path};
 
@@ -108,15 +104,20 @@ fn entry_bytes(version: i32, entry: &Entry) -> Vec<u8> {
                 integer(&mut bytes, 0);
                 continue;
             }
+            let mode = u8::try_from(mode).unwrap();
             integer(&mut bytes, if entry.no_mod { 2 } else { 1 });
             for mods in [64, 0].into_iter().take(if entry.no_mod { 2 } else { 1 }) {
                 bytes.push(0x08);
                 integer(&mut bytes, mods);
                 bytes.push(tag);
                 if tag == 0x0c {
-                    bytes.extend((mode as f32 + if mods == 0 { 1.5 } else { 10.0 }).to_le_bytes());
+                    bytes.extend(
+                        (f32::from(mode) + if mods == 0 { 1.5 } else { 10.0 }).to_le_bytes(),
+                    );
                 } else {
-                    bytes.extend((mode as f64 + if mods == 0 { 1.5 } else { 10.0 }).to_le_bytes());
+                    bytes.extend(
+                        (f64::from(mode) + if mods == 0 { 1.5 } else { 10.0 }).to_le_bytes(),
+                    );
                 }
             }
         }
@@ -1027,7 +1028,7 @@ fn maps_stars_and_status_from_stable() {
             ..Entry::default()
         };
         for (version, sizes) in [(2014_06_08, true), (2019_11_06, true), (2019_11_06, false)] {
-            let records = decode(&database(version, sizes, &[entry.clone()])).unwrap();
+            let records = decode(&database(version, sizes, std::slice::from_ref(&entry))).unwrap();
             assert_eq!(
                 records[0].beatmap.stars,
                 if version < 2014_06_09 {

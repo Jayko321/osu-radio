@@ -7,12 +7,7 @@ pub(super) async fn cover_migration_contracts(database: &Database, url: &str) {
     crate::migrations::Migrator::up(&database.connection, Some(8))
         .await
         .unwrap();
-    let installation = database
-        .osu_installations()
-        .register(&marker("cover-upgrade"), None)
-        .await
-        .unwrap()
-        .into_installation();
+    let installation = register_installation(database, "cover-upgrade").await;
     let imported = snapshot("Saved cover library", "/cover-upgrade/audio");
     let set = insert_legacy_set(database, installation.id, &imported[0]).await;
     let audio =
@@ -139,12 +134,7 @@ pub(super) async fn migration_contracts(database: &Database, url: &str) {
     crate::migrations::Migrator::up(&database.connection, Some(5))
         .await
         .unwrap();
-    let installation = database
-        .osu_installations()
-        .register(&marker("playlist-upgrade"), None)
-        .await
-        .unwrap()
-        .into_installation();
+    let installation = register_installation(database, "playlist-upgrade").await;
     let imported = snapshot("Existing library", "/playlist-upgrade/audio");
     let set = insert_legacy_set(database, installation.id, &imported[0]).await;
     let map = insert_legacy_beatmap(database, set.id, &imported[0].beatmaps[0], None, None, None)
@@ -256,12 +246,7 @@ pub(super) async fn unicode_migration_contracts(database: &Database) {
     crate::migrations::Migrator::up(&database.connection, Some(9))
         .await
         .unwrap();
-    let installation = database
-        .osu_installations()
-        .register(&marker("unicode-upgrade"), None)
-        .await
-        .unwrap()
-        .into_installation();
+    let installation = register_installation(database, "unicode-upgrade").await;
     let imported = snapshot("Ordinary", "/unicode-upgrade/audio");
     let set = insert_legacy_set(database, installation.id, &imported[0]).await;
     sql(database, "INSERT INTO beatmap_metadata(hash,title,title_unicode,artist,artist_unicode) VALUES \

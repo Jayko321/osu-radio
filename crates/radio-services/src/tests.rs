@@ -795,7 +795,210 @@ async fn snapshots_and_cleanup(database: &TestDatabase, other_pool: &TestDatabas
     database.osu_installations().delete(no_audio).await.unwrap();
 }
 
-#[allow(clippy::too_many_lines)] // Check the complete rollback contract together.
+async fn save_queue(database: &TestDatabase, state: &crate::QueueState) {
+    let tx = database.database.begin().await.unwrap();
+    tx.user_data().lock().await.unwrap();
+    tx.queue().save(state).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn play_queue(database: &TestDatabase) -> crate::PlaybackAssignment {
+    database
+        .queue()
+        .command(crate::PlaybackCommand::Play {
+            audio_source_id: None,
+        })
+        .await
+        .unwrap()
+}
+
+async fn install_abort_trigger(
+    database: &TestDatabase,
+    name: &str,
+    event: &str,
+    table: &str,
+    condition: Option<&str>,
+    message: &str,
+) {
+    #[cfg(feature = "sqlite")]
+    {
+        let when = condition.map_or(String::new(), |cond| format!(" WHEN {cond}"));
+        sql(
+            database,
+            &format!(
+                "CREATE TRIGGER {name} BEFORE {event} ON {table}{when} BEGIN SELECT RAISE(ABORT, '{message}'); END"
+            ),
+        )
+        .await;
+    }
+    #[cfg(feature = "postgres")]
+    {
+        let body = condition.map_or_else(
+            || format!("RAISE EXCEPTION '{message}';"),
+            |cond| format!("IF {cond} THEN RAISE EXCEPTION '{message}'; END IF; RETURN NEW;"),
+        );
+        sql(
+            database,
+            &format!(
+                "CREATE FUNCTION {name}_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN {body} END $$"
+            ),
+        )
+        .await;
+        sql(
+            database,
+            &format!(
+                "CREATE TRIGGER {name} BEFORE {event} ON {table} FOR EACH ROW EXECUTE FUNCTION {name}_fn()"
+            ),
+        )
+        .await;
+    }
+}
+
+async fn remove_abort_trigger(database: &TestDatabase, name: &str, table: &str) {
+    #[cfg(feature = "sqlite")]
+    {
+        let _ = table;
+        sql(database, &format!("DROP TRIGGER {name}")).await;
+    }
+    #[cfg(feature = "postgres")]
+    {
+        sql(database, &format!("DROP TRIGGER {name} ON {table}")).await;
+        sql(database, &format!("DROP FUNCTION {name}_fn()")).await;
+    }
+}
+
+async fn install_failure_trigger(database: &TestDatabase) {
+    install_abort_trigger(
+        database,
+        "fail_import",
+        "INSERT",
+        "beatmaps",
+        Some("NEW.difficulty_name = 'FAIL_IMPORT'"),
+        "forced import failure",
+    )
+    .await;
+}
+
+async fn remove_failure_trigger(database: &TestDatabase) {
+    remove_abort_trigger(database, "fail_import", "beatmaps").await;
+}
+
+struct SavedSnapshot {
+    installation: Option<crate::model::OsuInstallation>,
+    sets: Vec<crate::model::BeatmapSet>,
+    maps: Vec<crate::model::Beatmap>,
+    tags: Vec<crate::model::Tag>,
+    links: Vec<crate::model::Tag>,
+    metadata: Option<crate::model::BeatmapMetadata>,
+    audio: Option<crate::model::AudioSource>,
+    playlist_id: i32,
+    playlist: Option<crate::Playlist>,
+}
+
+impl SavedSnapshot {
+    async fn capture(database: &TestDatabase, id: i32, collection_name: &str) -> Self {
+        let installation = database.osu_installations().get(id).await.unwrap();
+        let sets = database.beatmap_sets().for_installation(id).await.unwrap();
+        let maps = database.beatmaps().for_set(sets[0].id).await.unwrap();
+        let tags = database.tags().all().await.unwrap();
+        let links = database.tags().for_set(sets[0].id).await.unwrap();
+        let metadata = database
+            .beatmap_metadata()
+            .get(maps[0].metadata_hash.as_ref().unwrap())
+            .await
+            .unwrap();
+        let audio = database
+            .audio_sources()
+            .get(maps[0].audio_source_id.unwrap())
+            .await
+            .unwrap();
+        let playlist_id = database
+            .playlists()
+            .all()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == collection_name)
+            .unwrap()
+            .id;
+        let playlist = database.playlists().get(playlist_id).await.unwrap();
+        Self {
+            installation,
+            sets,
+            maps,
+            tags,
+            links,
+            metadata,
+            audio,
+            playlist_id,
+            playlist,
+        }
+    }
+
+    async fn assert_preserved(
+        &self,
+        database: &TestDatabase,
+        id: i32,
+        rejected_title: &str,
+        rejected_audio_path: &str,
+    ) {
+        assert_eq!(
+            database.osu_installations().get(id).await.unwrap(),
+            self.installation
+        );
+        assert_eq!(
+            database.beatmap_sets().for_installation(id).await.unwrap(),
+            self.sets
+        );
+        assert_eq!(
+            database.beatmaps().for_set(self.sets[0].id).await.unwrap(),
+            self.maps
+        );
+        assert_eq!(
+            database
+                .beatmap_metadata()
+                .get(self.maps[0].metadata_hash.as_ref().unwrap())
+                .await
+                .unwrap(),
+            self.metadata
+        );
+        assert_eq!(
+            database
+                .audio_sources()
+                .get(self.maps[0].audio_source_id.unwrap())
+                .await
+                .unwrap(),
+            self.audio
+        );
+        assert!(
+            database
+                .beatmap_metadata()
+                .get(&metadata_hash(&metadata(rejected_title)).unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            database
+                .audio_sources()
+                .find(&SourceType::Local(rejected_audio_path.to_owned()))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(database.tags().all().await.unwrap(), self.tags);
+        assert_eq!(
+            database.playlists().get(self.playlist_id).await.unwrap(),
+            self.playlist
+        );
+        assert_eq!(
+            database.tags().for_set(self.sets[0].id).await.unwrap(),
+            self.links
+        );
+        assert_counts(database, [1, 2, 1, 1]).await;
+    }
+}
+
 async fn rollback_preserves_snapshot(database: &TestDatabase) {
     let installation = register(database, "rollback").await;
     database
@@ -806,41 +1009,9 @@ async fn rollback_preserves_snapshot(database: &TestDatabase) {
         )
         .await
         .unwrap();
-    let old_installation = database
-        .osu_installations()
-        .get(installation)
-        .await
-        .unwrap();
-    let old_sets = database
-        .beatmap_sets()
-        .for_installation(installation)
-        .await
-        .unwrap();
-    let old_maps = database.beatmaps().for_set(old_sets[0].id).await.unwrap();
-    let old_tags = database.tags().all().await.unwrap();
-    let old_links = database.tags().for_set(old_sets[0].id).await.unwrap();
-    let old_metadata = database
-        .beatmap_metadata()
-        .get(old_maps[0].metadata_hash.as_ref().unwrap())
-        .await
-        .unwrap();
-    let old_audio = database
-        .audio_sources()
-        .get(old_maps[0].audio_source_id.unwrap())
-        .await
-        .unwrap();
-    let playlist_id = database
-        .playlists()
-        .all()
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|p| p.name == "Old collection")
-        .unwrap()
-        .id;
-    let old_playlist = database.playlists().get(playlist_id).await.unwrap();
+    let saved = SavedSnapshot::capture(database, installation, "Old collection").await;
     assert_eq!(
-        old_maps[0].background_path.as_deref(),
+        saved.maps[0].background_path.as_deref(),
         Some("/audio/old.mp3.jpg")
     );
     install_failure_trigger(database).await;
@@ -857,96 +1028,20 @@ async fn rollback_preserves_snapshot(database: &TestDatabase) {
         .await
         .unwrap_err();
     assert!(format!("{error:#}").contains("forced import failure"));
-    assert_eq!(
-        database
-            .osu_installations()
-            .get(installation)
-            .await
-            .unwrap(),
-        old_installation
-    );
-    assert_eq!(
-        database
-            .beatmap_sets()
-            .for_installation(installation)
-            .await
-            .unwrap(),
-        old_sets
-    );
-    assert_eq!(
-        database.beatmaps().for_set(old_sets[0].id).await.unwrap(),
-        old_maps
-    );
-    assert_eq!(
-        database
-            .beatmap_metadata()
-            .get(old_maps[0].metadata_hash.as_ref().unwrap())
-            .await
-            .unwrap(),
-        old_metadata
-    );
-    assert_eq!(
-        database
-            .audio_sources()
-            .get(old_maps[0].audio_source_id.unwrap())
-            .await
-            .unwrap(),
-        old_audio
-    );
-    assert!(
-        database
-            .beatmap_metadata()
-            .get(&metadata_hash(&metadata("Failed")).unwrap())
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        database
-            .audio_sources()
-            .find(&SourceType::Local("/audio/failed.mp3".to_owned()))
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(database.tags().all().await.unwrap(), old_tags);
-    assert_eq!(
-        database.playlists().get(playlist_id).await.unwrap(),
-        old_playlist
-    );
-    assert_eq!(
-        database.tags().for_set(old_sets[0].id).await.unwrap(),
-        old_links
-    );
-    assert_counts(database, [1, 2, 1, 1]).await;
+    saved
+        .assert_preserved(database, installation, "Failed", "/audio/failed.mp3")
+        .await;
     remove_failure_trigger(database).await;
-    database.playlists().delete(playlist_id).await.unwrap();
+    database
+        .playlists()
+        .delete(saved.playlist_id)
+        .await
+        .unwrap();
     database
         .osu_installations()
         .delete(installation)
         .await
         .unwrap();
-}
-
-#[cfg(feature = "sqlite")]
-async fn install_failure_trigger(database: &TestDatabase) {
-    sql(database, "CREATE TRIGGER fail_import BEFORE INSERT ON beatmaps WHEN NEW.difficulty_name = 'FAIL_IMPORT' BEGIN SELECT RAISE(ABORT, 'forced import failure'); END").await;
-}
-
-#[cfg(feature = "postgres")]
-async fn install_failure_trigger(database: &TestDatabase) {
-    sql(database, "CREATE FUNCTION fail_import() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.difficulty_name = 'FAIL_IMPORT' THEN RAISE EXCEPTION 'forced import failure'; END IF; RETURN NEW; END $$").await;
-    sql(database, "CREATE TRIGGER fail_import BEFORE INSERT ON beatmaps FOR EACH ROW EXECUTE FUNCTION fail_import()").await;
-}
-
-async fn remove_failure_trigger(database: &TestDatabase) {
-    #[cfg(feature = "sqlite")]
-    sql(database, "DROP TRIGGER fail_import").await;
-    #[cfg(feature = "postgres")]
-    {
-        sql(database, "DROP TRIGGER fail_import ON beatmaps").await;
-        sql(database, "DROP FUNCTION fail_import()").await;
-    }
 }
 
 async fn concurrent_replacements_and_deletion(database: &TestDatabase, other_pool: &TestDatabase) {
@@ -1061,7 +1156,6 @@ async fn source_files_remain_untouched(database: &TestDatabase) {
 
 // Suspend after the complete service workflow, before commit, then cancel its owner.
 // This checks rollback of sets, shared-row cleanup and timestamp together without timing sleeps.
-#[allow(clippy::too_many_lines)] // Check the whole cancelled snapshot and collection together.
 async fn cancellation_preserves_snapshot(database: &TestDatabase) {
     let id = register(database, "cancelled").await;
     database
@@ -1076,31 +1170,7 @@ async fn cancellation_preserves_snapshot(database: &TestDatabase) {
         )
         .await
         .unwrap();
-    let old_installation = database.osu_installations().get(id).await.unwrap();
-    let old_sets = database.beatmap_sets().for_installation(id).await.unwrap();
-    let old_maps = database.beatmaps().for_set(old_sets[0].id).await.unwrap();
-    let old_tags = database.tags().all().await.unwrap();
-    let old_links = database.tags().for_set(old_sets[0].id).await.unwrap();
-    let old_metadata = database
-        .beatmap_metadata()
-        .get(old_maps[0].metadata_hash.as_ref().unwrap())
-        .await
-        .unwrap();
-    let old_audio = database
-        .audio_sources()
-        .get(old_maps[0].audio_source_id.unwrap())
-        .await
-        .unwrap();
-    let playlist_id = database
-        .playlists()
-        .all()
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|p| p.name == "Before cancel collection")
-        .unwrap()
-        .id;
-    let old_playlist = database.playlists().get(playlist_id).await.unwrap();
+    let saved = SavedSnapshot::capture(database, id, "Before cancel collection").await;
     let services = database.services.clone();
     let (ready, wait) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
@@ -1129,61 +1199,14 @@ async fn cancellation_preserves_snapshot(database: &TestDatabase) {
     wait.await.unwrap();
     task.abort();
     assert!(task.await.unwrap_err().is_cancelled());
-    assert_eq!(
-        database.osu_installations().get(id).await.unwrap(),
-        old_installation
-    );
-    assert_eq!(
-        database.beatmap_sets().for_installation(id).await.unwrap(),
-        old_sets
-    );
-    assert_eq!(
-        database.beatmaps().for_set(old_sets[0].id).await.unwrap(),
-        old_maps
-    );
-    assert_eq!(
-        database
-            .beatmap_metadata()
-            .get(old_maps[0].metadata_hash.as_ref().unwrap())
-            .await
-            .unwrap(),
-        old_metadata
-    );
-    assert_eq!(
-        database
-            .audio_sources()
-            .get(old_maps[0].audio_source_id.unwrap())
-            .await
-            .unwrap(),
-        old_audio
-    );
-    assert!(
-        database
-            .beatmap_metadata()
-            .get(&metadata_hash(&metadata("Cancelled")).unwrap())
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        database
-            .audio_sources()
-            .find(&SourceType::Local("/audio/cancelled.mp3".into()))
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(database.tags().all().await.unwrap(), old_tags);
-    assert_eq!(
-        database.playlists().get(playlist_id).await.unwrap(),
-        old_playlist
-    );
-    assert_eq!(
-        database.tags().for_set(old_sets[0].id).await.unwrap(),
-        old_links
-    );
-    assert_counts(database, [1, 2, 1, 1]).await;
-    database.playlists().delete(playlist_id).await.unwrap();
+    saved
+        .assert_preserved(database, id, "Cancelled", "/audio/cancelled.mp3")
+        .await;
+    database
+        .playlists()
+        .delete(saved.playlist_id)
+        .await
+        .unwrap();
     database.osu_installations().delete(id).await.unwrap();
 }
 

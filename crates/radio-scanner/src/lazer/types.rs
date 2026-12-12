@@ -75,19 +75,11 @@ struct LazerRealmUser {
     country_code: Option<String>,
 }
 
+#[cfg(test)]
 pub(crate) fn parse_lazer_beatmap_set_line(line: &str) -> Result<ImportedBeatmapSet> {
     let record: LazerBeatmapSetRecord =
         serde_json::from_str(line).context("failed to parse osu!lazer beatmap set JSON")?;
-
-    let mut set: ImportedBeatmapSet = record.into();
-    for beatmap in &mut set.beatmaps {
-        beatmap.md5_hash = beatmap
-            .md5_hash
-            .as_deref()
-            .map(crate::normalize_md5)
-            .transpose()?;
-    }
-    Ok(set)
+    record.try_into()
 }
 
 #[derive(Deserialize)]
@@ -106,7 +98,11 @@ pub(crate) fn parse_lazer_line(line: &str) -> Result<LazerRecord> {
     let value: serde_json::Value =
         serde_json::from_str(line).context("invalid Realm helper JSON")?;
     match value.get("type") {
-        None => Ok(LazerRecord::BeatmapSet(parse_lazer_beatmap_set_line(line)?)),
+        None => {
+            let record: LazerBeatmapSetRecord = serde_json::from_value(value)
+                .context("failed to parse osu!lazer beatmap set JSON")?;
+            Ok(LazerRecord::BeatmapSet(record.try_into()?))
+        }
         Some(serde_json::Value::String(kind)) if kind == "collection" => {
             let record: LazerCollectionRecord =
                 serde_json::from_value(value).context("invalid osu!lazer collection JSON")?;
@@ -136,8 +132,10 @@ pub(crate) fn parse_lazer_line(line: &str) -> Result<LazerRecord> {
     }
 }
 
-impl From<LazerBeatmapSetRecord> for ImportedBeatmapSet {
-    fn from(record: LazerBeatmapSetRecord) -> Self {
+impl TryFrom<LazerBeatmapSetRecord> for ImportedBeatmapSet {
+    type Error = anyhow::Error;
+
+    fn try_from(record: LazerBeatmapSetRecord) -> Result<Self> {
         let LazerBeatmapSetRecord {
             source,
             online_id,
@@ -148,7 +146,7 @@ impl From<LazerBeatmapSetRecord> for ImportedBeatmapSet {
             beatmaps,
         } = record;
 
-        Self {
+        Ok(Self {
             source: match source {
                 LazerSource::Lazer => OsuKind::Lazer,
             },
@@ -157,15 +155,20 @@ impl From<LazerBeatmapSetRecord> for ImportedBeatmapSet {
             ranked_at_ms,
             submitted_at_ms,
             files: files.into_iter().map(Into::into).collect(),
-            beatmaps: beatmaps.into_iter().map(Into::into).collect(),
-        }
+            beatmaps: beatmaps
+                .into_iter()
+                .map(TryInto::try_into)
+                .collect::<Result<_>>()?,
+        })
     }
 }
 
 #[allow(clippy::float_cmp)] // -1 is the exact source sentinel.
-impl From<LazerBeatmapRecord> for ImportedBeatmap {
-    fn from(record: LazerBeatmapRecord) -> Self {
-        Self {
+impl TryFrom<LazerBeatmapRecord> for ImportedBeatmap {
+    type Error = anyhow::Error;
+
+    fn try_from(record: LazerBeatmapRecord) -> Result<Self> {
+        Ok(Self {
             osu_last_played_at_ms: record.osu_last_played_at_ms,
             stars: record.stars.filter(|&stars| stars != -1.0),
             status: match record.status {
@@ -180,11 +183,15 @@ impl From<LazerBeatmapRecord> for ImportedBeatmap {
                 _ => None,
             },
             difficulty_name: record.difficulty_name,
-            md5_hash: record.md5_hash,
+            md5_hash: record
+                .md5_hash
+                .as_deref()
+                .map(crate::normalize_md5)
+                .transpose()?,
             bpm: record.bpm,
             hash: record.hash,
             metadata: record.metadata.map(Into::into),
-        }
+        })
     }
 }
 

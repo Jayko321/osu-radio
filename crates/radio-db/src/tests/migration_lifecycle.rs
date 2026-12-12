@@ -1,6 +1,5 @@
 use super::*;
 use crate::migrations::Migrator;
-use sea_orm::Statement;
 use sea_orm_migration::{MigratorTrait, SchemaManager};
 
 #[cfg(feature = "sqlite")]
@@ -120,29 +119,10 @@ async fn library_search_upgrade(database: &Database) {
                     identity.title_unicode.clone().into(),
                     identity.artist.clone().into(),
                     identity.artist_unicode.clone().into(),
-                    identity
-                        .title
-                        .as_deref()
-                        .unwrap_or_default()
-                        .to_lowercase()
-                        .into(),
-                    identity
-                        .title_unicode
-                        .as_deref()
-                        .unwrap_or_default()
-                        .to_lowercase()
-                        .into(),
-                    identity
-                        .artist
-                        .as_deref()
-                        .unwrap_or_default()
-                        .to_lowercase()
-                        .into(),
-                    identity
-                        .artist_unicode
-                        .as_deref()
-                        .unwrap_or_default()
-                        .to_lowercase()
+                    crate::repositories::normalize_search(identity.title.as_deref()).into(),
+                    crate::repositories::normalize_search(identity.title_unicode.as_deref()).into(),
+                    crate::repositories::normalize_search(identity.artist.as_deref()).into(),
+                    crate::repositories::normalize_search(identity.artist_unicode.as_deref())
                         .into(),
                     serde_json::json!({"online_id": 7, "username": "Mapper", "country_code": "JP"})
                         .into(),
@@ -189,12 +169,13 @@ async fn library_search_upgrade(database: &Database) {
                 .hash,
             identity_hash
         );
-        let rows = database.connection.query_all_raw(Statement::from_string(
-            database.connection.get_database_backend(),
+        let rows = query_all(
+            database,
             "SELECT m.hash,m.search_mapper,m.search_source,b.id,b.stars,b.status,s.ranked_at_ms,s.submitted_at_ms,a.duration_ms \
              FROM beatmap_metadata m JOIN beatmaps b ON b.metadata_hash=m.hash \
              JOIN beatmap_sets s ON s.id=b.beatmap_set_id JOIN audio_sources a ON a.id=b.audio_source_id ORDER BY b.id",
-        )).await.unwrap();
+        )
+        .await;
         assert_eq!(rows.len(), 257);
         for row in rows {
             let id = row.try_get::<i32>("", "id").unwrap();
@@ -245,8 +226,11 @@ fn legacy_search_values(id: i32) -> (Option<serde_json::Value>, Option<String>) 
 }
 
 async fn assert_legacy_search_data(database: &Database) {
-    let rows = database.connection.query_all_raw(Statement::from_string(database.connection.get_database_backend(),
-        "SELECT m.hash,m.title,m.author,m.source,b.id,b.hash AS map_hash,b.beatmap_set_id,b.audio_source_id FROM beatmap_metadata m JOIN beatmaps b ON b.metadata_hash=m.hash ORDER BY b.id")).await.unwrap();
+    let rows = query_all(
+        database,
+        "SELECT m.hash,m.title,m.author,m.source,b.id,b.hash AS map_hash,b.beatmap_set_id,b.audio_source_id FROM beatmap_metadata m JOIN beatmaps b ON b.metadata_hash=m.hash ORDER BY b.id",
+    )
+    .await;
     assert_eq!(rows.len(), 257);
     for row in rows {
         let id = row.try_get::<i32>("", "id").unwrap();
@@ -272,8 +256,11 @@ async fn assert_legacy_search_data(database: &Database) {
         assert_eq!(row.try_get::<i32>("", "beatmap_set_id").unwrap(), 1);
         assert_eq!(row.try_get::<i32>("", "audio_source_id").unwrap(), 1);
     }
-    let row = database.connection.query_one_raw(Statement::from_string(database.connection.get_database_backend(),
-        "SELECT s.id AS set_id,s.online_id,s.hash AS set_hash,a.id AS audio_id,a.location,p.id AS playlist_id,p.name,i.id AS item_id,i.beatmap_hash,h.last_played_at_ms,h.playback_token,u.global_volume_percent FROM beatmap_sets s JOIN audio_sources a ON a.id=1 JOIN playlists p ON p.id=1 JOIN playlist_items i ON i.playlist_id=p.id JOIN listening_history h ON h.source_location=a.location JOIN user_data u ON u.id=1 WHERE s.id=1")).await.unwrap().unwrap();
+    let row = query_one(
+        database,
+        "SELECT s.id AS set_id,s.online_id,s.hash AS set_hash,a.id AS audio_id,a.location,p.id AS playlist_id,p.name,i.id AS item_id,i.beatmap_hash,h.last_played_at_ms,h.playback_token,u.global_volume_percent FROM beatmap_sets s JOIN audio_sources a ON a.id=1 JOIN playlists p ON p.id=1 JOIN playlist_items i ON i.playlist_id=p.id JOIN listening_history h ON h.source_location=a.location JOIN user_data u ON u.id=1 WHERE s.id=1",
+    )
+    .await;
     for column in ["set_id", "audio_id", "playlist_id", "item_id"] {
         assert_eq!(row.try_get::<i32>("", column).unwrap(), 1);
     }
@@ -402,15 +389,7 @@ async fn initial_schema_constraints_and_ownership(database: &Database) {
         ("beatmap_metadata", 1),
         ("audio_sources", 1),
     ] {
-        let row = database
-            .connection
-            .query_one_raw(Statement::from_string(
-                database.connection.get_database_backend(),
-                format!("SELECT COUNT(*) AS count FROM {table}"),
-            ))
-            .await
-            .unwrap()
-            .unwrap();
+        let row = query_one(database, &format!("SELECT COUNT(*) AS count FROM {table}")).await;
         assert_eq!(
             row.try_get::<i64>("", "count").unwrap(),
             expected,
@@ -484,13 +463,7 @@ async fn reversible_migrations_preserve_the_library(database: &Database) {
 
 async fn assert_schema(database: &Database, version: usize) {
     let manager = SchemaManager::new(&database.connection);
-    assert_eq!(
-        Migrator::get_applied_migrations(&database.connection)
-            .await
-            .unwrap()
-            .len(),
-        version
-    );
+    assert_eq!(applied_migration_count(database).await, version);
     for (table, since) in [
         ("playback_queue", 5),
         ("playlists", 6),
@@ -586,9 +559,13 @@ async fn assert_library(
             .unwrap(),
         Some(installation.clone())
     );
-    let row = database.connection.query_one_raw(Statement::from_string(database.connection.get_database_backend(),
-        format!("SELECT difficulty_name, background_path, beatmap_set_id FROM beatmaps WHERE id = {map_id}")))
-        .await.unwrap().unwrap();
+    let row = query_one(
+        database,
+        &format!(
+            "SELECT difficulty_name, background_path, beatmap_set_id FROM beatmaps WHERE id = {map_id}"
+        ),
+    )
+    .await;
     assert_eq!(
         row.try_get::<String>("", "difficulty_name").unwrap(),
         "Easy"
@@ -598,15 +575,7 @@ async fn assert_library(
         "/migration/cover"
     );
     assert_eq!(row.try_get::<i32>("", "beatmap_set_id").unwrap(), set_id);
-    let row = database
-        .connection
-        .query_one_raw(Statement::from_string(
-            database.connection.get_database_backend(),
-            "SELECT id FROM migration_probe",
-        ))
-        .await
-        .unwrap()
-        .unwrap();
+    let row = query_one(database, "SELECT id FROM migration_probe").await;
     assert_eq!(row.try_get::<i32>("", "id").unwrap(), 42);
 }
 
@@ -683,11 +652,12 @@ async fn search_text_upgrade(database: &Database) {
     for _ in 0..2 {
         database.migrate().await.unwrap();
         assert_schema(database, 19).await;
-        let rows = database.connection.query_all_raw(Statement::from_string(
-            database.connection.get_database_backend(),
+        let rows = query_all(
+            database,
             "SELECT m.*, b.id, b.difficulty_name, b.search_difficulty_name FROM beatmap_metadata m \
              JOIN beatmaps b ON b.metadata_hash = m.hash ORDER BY b.id",
-        )).await.unwrap();
+        )
+        .await;
         assert_eq!(rows.len(), 257);
         for row in rows {
             let id = row.try_get::<i32>("", "id").unwrap();
@@ -752,15 +722,11 @@ async fn background_downgrade_and_native_path_guard(database: &Database) {
             .await
             .unwrap()
     );
-    let row = database
-        .connection
-        .query_one_raw(Statement::from_string(
-            database.connection.get_database_backend(),
-            "SELECT difficulty_name FROM beatmaps WHERE id = 1",
-        ))
-        .await
-        .unwrap()
-        .unwrap();
+    let row = query_one(
+        database,
+        "SELECT difficulty_name FROM beatmaps WHERE id = 1",
+    )
+    .await;
     assert_eq!(
         row.try_get::<String>("", "difficulty_name").unwrap(),
         "Keep difficulty"
@@ -780,13 +746,7 @@ async fn background_downgrade_and_native_path_guard(database: &Database) {
             .to_string()
             .contains("cannot be downgraded to lossy text storage")
     );
-    assert_eq!(
-        Migrator::get_applied_migrations(&database.connection)
-            .await
-            .unwrap()
-            .len(),
-        3
-    );
+    assert_eq!(applied_migration_count(database).await, 3);
     assert_eq!(
         database.osu_installations().get(1).await.unwrap(),
         Some(installation)

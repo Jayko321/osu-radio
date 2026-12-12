@@ -106,10 +106,7 @@ impl BeatmapSetRepository<'_> {
     where
         F: FnMut(&str) -> bool + Send,
     {
-        #[cfg(feature = "sqlite")]
-        let (parameter, contains) = ("?", "instr");
-        #[cfg(feature = "postgres")]
-        let (parameter, contains) = ("$1", "strpos");
+        let parameter = super::param(1);
         let fields: &[&str] = match criterion.field {
             TextField::Any => &[
                 "m.search_artist",
@@ -132,7 +129,7 @@ impl BeatmapSetRepository<'_> {
             if criterion.exact {
                 format!("{field} = needle.word")
             } else {
-                format!("{contains}({field}, needle.word) > 0")
+                super::sql_contains(field, "needle.word")
             }
         };
         let branches = fields.iter().map(|field| {
@@ -187,24 +184,14 @@ impl BeatmapSetRepository<'_> {
     }
 
     pub async fn matching_online_set_id(&self, online_id: i32) -> Result<Vec<i32>> {
-        #[cfg(feature = "sqlite")]
-        let parameter = "?";
-        #[cfg(feature = "postgres")]
-        let parameter = "$1";
-        let statement = sea_orm::Statement::from_sql_and_values(
-            self.connection.get_database_backend(),
+        self.search_ids(
             format!(
-                "SELECT DISTINCT b.audio_source_id AS id FROM beatmaps b JOIN beatmap_sets s ON s.id = b.beatmap_set_id WHERE b.audio_source_id IS NOT NULL AND s.online_id = {parameter}"
+                "SELECT DISTINCT b.audio_source_id AS id FROM beatmaps b JOIN beatmap_sets s ON s.id = b.beatmap_set_id WHERE b.audio_source_id IS NOT NULL AND s.online_id = {}",
+                super::param(1)
             ),
-            [online_id.into()],
-        );
-        let mut ids = Vec::new();
-        super::query_each::<IdRow>(&self.connection, statement, |row| {
-            ids.push(row.id);
-            Ok(())
-        })
-        .await?;
-        Ok(ids)
+            vec![online_id.into()],
+        )
+        .await
     }
 
     /// Conditions for one field apply to the same known source value.
@@ -218,41 +205,26 @@ impl BeatmapSetRepository<'_> {
         let stars = "CASE WHEN ABS(b.stars) >= 90071992547409.92 THEN b.stars WHEN b.stars = ROUND(b.stars * 100.0) / 100.0 THEN b.stars ELSE (CAST(b.stars * 100 AS INTEGER) - CASE WHEN b.stars * 100 < CAST(b.stars * 100 AS INTEGER) THEN 1 ELSE 0 END) / 100.0 END";
         #[cfg(feature = "postgres")]
         let stars = "CASE WHEN ABS(b.stars) >= 90071992547409.92 THEN b.stars WHEN b.stars = ROUND(b.stars * 100.0) / 100.0 THEN b.stars ELSE FLOOR(b.stars * 100.0) / 100.0 END";
-        let (column, source) = match field {
-            NumericField::Bpm => ("b.bpm", "beatmaps b"),
-            NumericField::Stars => (stars, "beatmaps b"),
+        let (column, known, source) = match field {
+            NumericField::Bpm => ("b.bpm", "b.bpm", "beatmaps b"),
+            NumericField::Stars => (stars, "b.stars", "beatmaps b"),
             NumericField::Length => (
+                "a.duration_ms",
                 "a.duration_ms",
                 "beatmaps b JOIN audio_sources a ON a.id = b.audio_source_id",
             ),
         };
-        let known = match field {
-            NumericField::Bpm => "b.bpm",
-            NumericField::Stars => "b.stars",
-            NumericField::Length => "a.duration_ms",
-        };
-        let mut values: Vec<sea_orm::Value> = Vec::new();
+        let mut params = super::SqlParams::new();
         let mut predicates = vec![format!("{known} IS NOT NULL")];
         for criterion in criteria {
-            let mut bind = |value: sea_orm::Value| {
-                values.push(value);
-                #[cfg(feature = "sqlite")]
-                {
-                    "?".to_owned()
-                }
-                #[cfg(feature = "postgres")]
-                {
-                    format!("${}", values.len())
-                }
-            };
             let op = criterion.comparison;
             let predicate = match criterion.value {
                 NumericValue::Number(n)
                     if field == NumericField::Bpm
                         && matches!(op, Comparison::Equal | Comparison::NotEqual) =>
                 {
-                    let lower = bind((n - 0.5).into());
-                    let upper = bind((n + 0.5).into());
+                    let lower = params.push(n - 0.5);
+                    let upper = params.push(n + 0.5);
                     if op == Comparison::Equal {
                         format!("{column} BETWEEN {lower} AND {upper}")
                     } else {
@@ -260,16 +232,16 @@ impl BeatmapSetRepository<'_> {
                     }
                 }
                 NumericValue::Number(n) => {
-                    format!("{column} {} {}", comparison_sql(op), bind(n.into()))
+                    format!("{column} {} {}", comparison_sql(op), params.push(n))
                 }
                 NumericValue::Milliseconds { whole, fractional } => match (op, fractional) {
                     (Comparison::Equal, true) => "1 = 0".into(),
                     (Comparison::NotEqual, true) => "1 = 1".into(),
-                    (Comparison::Less, true) => format!("{column} <= {}", bind(whole.into())),
+                    (Comparison::Less, true) => format!("{column} <= {}", params.push(whole)),
                     (Comparison::GreaterEqual, true) => {
-                        format!("{column} > {}", bind(whole.into()))
+                        format!("{column} > {}", params.push(whole))
                     }
-                    _ => format!("{column} {} {}", comparison_sql(op), bind(whole.into())),
+                    _ => format!("{column} {} {}", comparison_sql(op), params.push(whole)),
                 },
             };
             predicates.push(predicate);
@@ -278,36 +250,28 @@ impl BeatmapSetRepository<'_> {
             "SELECT DISTINCT b.audio_source_id AS id FROM {source} WHERE b.audio_source_id IS NOT NULL AND {}",
             predicates.join(" AND ")
         );
-        let statement = sea_orm::Statement::from_sql_and_values(
-            self.connection.get_database_backend(),
-            sql,
-            values,
-        );
-        let mut ids = Vec::new();
-        super::query_each::<IdRow>(&self.connection, statement, |row| {
-            ids.push(row.id);
-            Ok(())
-        })
-        .await?;
-        Ok(ids)
+        self.search_ids(sql, params.into_values()).await
     }
 
     pub async fn matching_status(&self, statuses: &[String]) -> Result<Vec<i32>> {
-        let mut values = Vec::new();
+        let mut params = super::SqlParams::new();
         let mut predicates = Vec::new();
         for status in statuses {
             if status == "none" {
                 predicates.push("b.status IS NULL".to_owned());
             } else {
-                values.push(status.clone().into());
-                #[cfg(feature = "sqlite")]
-                let placeholder = "?".to_owned();
-                #[cfg(feature = "postgres")]
-                let placeholder = format!("${}", values.len());
+                let placeholder = params.push(status.clone());
                 predicates.push(format!("b.status = {placeholder}"));
             }
         }
-        self.search_ids(format!("SELECT DISTINCT b.audio_source_id AS id FROM beatmaps b WHERE b.audio_source_id IS NOT NULL AND ({})", predicates.join(" OR ")), values).await
+        self.search_ids(
+            format!(
+                "SELECT DISTINCT b.audio_source_id AS id FROM beatmaps b WHERE b.audio_source_id IS NOT NULL AND ({})",
+                predicates.join(" OR ")
+            ),
+            params.into_values(),
+        )
+        .await
     }
 
     pub async fn matching_dates(
@@ -319,39 +283,35 @@ impl BeatmapSetRepository<'_> {
             DateField::Ranked => "s.ranked_at_ms",
             DateField::Submitted => "s.submitted_at_ms",
         };
-        let mut values = Vec::new();
+        let mut params = super::SqlParams::new();
         let mut predicates = vec![format!("{column} IS NOT NULL")];
         for criterion in criteria {
-            let mut bind = |v: i64| {
-                values.push(v.into());
-                #[cfg(feature = "sqlite")]
-                {
-                    "?".to_owned()
-                }
-                #[cfg(feature = "postgres")]
-                {
-                    format!("${}", values.len())
-                }
-            };
             let predicate = match criterion.comparison {
                 Comparison::Equal => format!(
                     "({column} >= {} AND {column} < {})",
-                    bind(criterion.start),
-                    bind(criterion.end)
+                    params.push(criterion.start),
+                    params.push(criterion.end)
                 ),
                 Comparison::NotEqual => format!(
                     "({column} < {} OR {column} >= {})",
-                    bind(criterion.start),
-                    bind(criterion.end)
+                    params.push(criterion.start),
+                    params.push(criterion.end)
                 ),
-                Comparison::Less => format!("{column} < {}", bind(criterion.start)),
-                Comparison::LessEqual => format!("{column} < {}", bind(criterion.end)),
-                Comparison::Greater => format!("{column} >= {}", bind(criterion.end)),
-                Comparison::GreaterEqual => format!("{column} >= {}", bind(criterion.start)),
+                Comparison::Less => format!("{column} < {}", params.push(criterion.start)),
+                Comparison::LessEqual => format!("{column} < {}", params.push(criterion.end)),
+                Comparison::Greater => format!("{column} >= {}", params.push(criterion.end)),
+                Comparison::GreaterEqual => format!("{column} >= {}", params.push(criterion.start)),
             };
             predicates.push(predicate);
         }
-        self.search_ids(format!("SELECT DISTINCT b.audio_source_id AS id FROM beatmaps b JOIN beatmap_sets s ON s.id = b.beatmap_set_id WHERE b.audio_source_id IS NOT NULL AND {}", predicates.join(" AND ")), values).await
+        self.search_ids(
+            format!(
+                "SELECT DISTINCT b.audio_source_id AS id FROM beatmaps b JOIN beatmap_sets s ON s.id = b.beatmap_set_id WHERE b.audio_source_id IS NOT NULL AND {}",
+                predicates.join(" AND ")
+            ),
+            params.into_values(),
+        )
+        .await
     }
 
     pub async fn matching_played(
@@ -360,7 +320,7 @@ impl BeatmapSetRepository<'_> {
         ages: &[(Comparison, i64, bool)],
         now: i64,
     ) -> Result<Vec<i32>> {
-        let mut values: Vec<sea_orm::Value> = Vec::new();
+        let mut params = super::SqlParams::new();
         let mut predicates = Vec::new();
         for value in played {
             predicates.push(
@@ -399,16 +359,19 @@ impl BeatmapSetRepository<'_> {
                 (Comparison::Greater, _) | (Comparison::GreaterEqual, true) => "<",
                 (Comparison::GreaterEqual, false) => "<=",
             };
-            values.push(threshold.into());
-            #[cfg(feature = "sqlite")]
-            let placeholder = "?".to_owned();
-            #[cfg(feature = "postgres")]
-            let placeholder = format!("${}", values.len());
+            let placeholder = params.push(threshold);
             predicates.push(format!(
                 "MAX(b.osu_last_played_at_ms) {relation} {placeholder}"
             ));
         }
-        self.search_ids(format!("SELECT b.audio_source_id AS id FROM beatmaps b WHERE b.audio_source_id IS NOT NULL GROUP BY b.audio_source_id HAVING {}", predicates.join(" AND ")), values).await
+        self.search_ids(
+            format!(
+                "SELECT b.audio_source_id AS id FROM beatmaps b WHERE b.audio_source_id IS NOT NULL GROUP BY b.audio_source_id HAVING {}",
+                predicates.join(" AND ")
+            ),
+            params.into_values(),
+        )
+        .await
     }
 
     async fn search_ids(&self, sql: String, values: Vec<sea_orm::Value>) -> Result<Vec<i32>> {
@@ -427,17 +390,12 @@ impl BeatmapSetRepository<'_> {
     }
 
     pub async fn audio_source_ids(&self) -> Result<Vec<i32>> {
-        let statement = sea_orm::Statement::from_string(
-            self.connection.get_database_backend(),
-            "SELECT DISTINCT audio_source_id AS id FROM beatmaps WHERE audio_source_id IS NOT NULL ORDER BY audio_source_id",
-        );
-        let mut ids = Vec::new();
-        super::query_each::<IdRow>(&self.connection, statement, |row| {
-            ids.push(row.id);
-            Ok(())
-        })
-        .await?;
-        Ok(ids)
+        self.search_ids(
+            "SELECT DISTINCT audio_source_id AS id FROM beatmaps WHERE audio_source_id IS NOT NULL ORDER BY audio_source_id"
+                .to_owned(),
+            Vec::new(),
+        )
+        .await
     }
 
     pub async fn multiple_audio_set_ids(&self) -> Result<HashSet<i32>> {

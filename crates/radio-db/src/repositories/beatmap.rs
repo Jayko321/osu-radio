@@ -23,11 +23,9 @@ impl BeatmapRepository<'_> {
                 stars: Set(imported.stars),
                 status: Set(imported.status.map(|status| status.as_str().to_owned())),
                 difficulty_name: Set(imported.difficulty_name.clone()),
-                search_difficulty_name: Set(imported
-                    .difficulty_name
-                    .as_deref()
-                    .unwrap_or_default()
-                    .to_lowercase()),
+                search_difficulty_name: Set(super::normalize_search(
+                    imported.difficulty_name.as_deref(),
+                )),
                 bpm: Set(imported.bpm),
                 hash: Set(imported.hash.clone()),
                 md5_hash: Set(imported.md5_hash.clone()),

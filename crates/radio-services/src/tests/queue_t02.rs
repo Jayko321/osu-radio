@@ -1,4 +1,4 @@
-use super::*;
+use super::{play_queue as play, save_queue as save, *};
 use crate::{
     PlaybackCommand as Command, PlaybackMode as Mode, QueueAvailability as Availability,
     QueueEntryId, QueueError, QueueItemRef as Item, QueuePlacement as Placement, QueueState,
@@ -14,22 +14,6 @@ pub(super) async fn contracts(db: &TestDatabase, other: &TestDatabase, ids: [i32
     history_limit(db, ids[0]).await;
     rollback(db, other, ids[0]).await;
     db.queue().clear().await.unwrap();
-}
-
-async fn save(db: &TestDatabase, state: &QueueState) {
-    let tx = db.database.begin().await.unwrap();
-    tx.user_data().lock().await.unwrap();
-    tx.queue().save(state).await.unwrap();
-    tx.commit().await.unwrap();
-}
-
-async fn play(db: &TestDatabase) -> crate::PlaybackAssignment {
-    db.queue()
-        .command(Command::Play {
-            audio_source_id: None,
-        })
-        .await
-        .unwrap()
 }
 
 async fn insertions(db: &TestDatabase, [a, b, c, x]: [i32; 4]) {
@@ -663,13 +647,15 @@ async fn rollback(db: &TestDatabase, other: &TestDatabase, audio: i32) {
     db.queue().append(vec![audio, audio]).await.unwrap();
     play(db).await;
     let before = db.queue().snapshot().await.unwrap();
-    #[cfg(feature = "sqlite")]
-    sql(db, "CREATE TRIGGER reject_t02 BEFORE INSERT ON queue_entries BEGIN SELECT RAISE(ABORT, 'T02 rollback'); END").await;
-    #[cfg(feature = "postgres")]
-    {
-        sql(db, "CREATE FUNCTION reject_t02_fn() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'T02 rollback'; END $$").await;
-        sql(db, "CREATE TRIGGER reject_t02 BEFORE INSERT ON queue_entries FOR EACH ROW EXECUTE FUNCTION reject_t02_fn()").await;
-    }
+    install_abort_trigger(
+        db,
+        "reject_t02",
+        "INSERT",
+        "queue_entries",
+        None,
+        "T02 rollback",
+    )
+    .await;
     let check = db.queue().pending_checks().await.unwrap().remove(0);
     assert!(db.queue().apply_check(check.clone(), true).await.is_err());
     assert_eq!(other.queue().snapshot().await.unwrap(), before);
@@ -680,13 +666,7 @@ async fn rollback(db: &TestDatabase, other: &TestDatabase, audio: i32) {
             .is_err()
     );
     assert_eq!(other.queue().snapshot().await.unwrap(), before);
-    #[cfg(feature = "sqlite")]
-    sql(db, "DROP TRIGGER reject_t02").await;
-    #[cfg(feature = "postgres")]
-    {
-        sql(db, "DROP TRIGGER reject_t02 ON queue_entries").await;
-        sql(db, "DROP FUNCTION reject_t02_fn()").await;
-    }
+    remove_abort_trigger(db, "reject_t02", "queue_entries").await;
     let revision = before.revision;
     sql(
         db,

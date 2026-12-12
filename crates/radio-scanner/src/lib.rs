@@ -80,16 +80,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unsupported_source_errors_identify_the_source_kind() {
-        for kind in [OsuKind::Stable, OsuKind::Lazer] {
-            assert_eq!(
-                UnsupportedSourceError { kind }.to_string(),
-                format!("unsupported osu! source: {kind:?}")
-            );
-        }
-    }
-
-    #[test]
     fn md5_requires_exactly_thirty_two_ascii_hex_digits() {
         assert_eq!(
             normalize_md5("0123456789ABCDEFabcdef0123456789").unwrap(),

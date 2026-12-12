@@ -1,6 +1,8 @@
 use super::*;
 use crate::controller::{AppCommand, MediaJob, MediaTicket};
-use crate::view_models::PlaylistAction;
+use crate::models::LibraryTrack;
+use crate::view_models::{PlaylistAction, TrackNamePreferences};
+use std::time::Duration;
 
 fn track(id: i32, title: &str, artist: &str, date: Option<i64>) -> Track {
     let mut track = crate::controller::tests::track(id);
@@ -158,24 +160,182 @@ fn incoming_search_results_keep_sort_and_newer_known_dates() {
         invalidate_artwork: true,
         result: Ok(vec![track(3, "Z", "Z", Some(100))]),
     });
-    assert_eq!(ids(&state.library.tracks), [2, 1]);
+    assert_eq!(state.library.track_ids, [2, 1]);
     state.library.query = "search".into();
     state.complete(crate::controller::Completed::Library {
         request: 2,
         invalidate_artwork: true,
         result: Ok(vec![track(2, "B", "B", None), track(1, "A", "A", Some(1))]),
     });
-    assert_eq!(ids(&state.library.tracks), [1, 2]);
-    assert_eq!(
-        state.library.tracks.get(1).unwrap().last_played_at_ms,
-        Some(40)
-    );
+    assert_eq!(state.library.track_ids, [1, 2]);
+    assert_eq!(state.track(2).unwrap().last_played_at_ms, Some(40));
     state.replace_tracks(Vec::new(), true);
     state.replace_tracks(
         vec![track(1, "A", "A", None), track(2, "B", "B", None)],
         true,
     );
-    assert_eq!(ids(&state.library.tracks), [1, 2]);
+    assert_eq!(state.library.track_ids, [1, 2]);
     state.command(AppCommand::Playlist(PlaylistAction::Select(None)));
     assert_eq!(state.settings.sort, TrackSort::RecentlyPlayed);
+}
+
+fn unicode_track(id: i32, ordinary: &str, unicode: &str) -> Track {
+    Track::from(LibraryTrack {
+        audio_source_id: id,
+        last_played_at_ms: None,
+        volume_percent: None,
+        mods: None,
+        title: Some(ordinary.into()),
+        title_unicode: Some(unicode.into()),
+        artist: Some("Artist".into()),
+        artist_unicode: Some("演奏者".into()),
+        cover_beatmap_id: Some(id.saturating_add(100)),
+        difficulties: Vec::new(),
+    })
+}
+
+#[test]
+fn four_combinations_and_blank_fallbacks_preserve_suffix_and_media() {
+    let mut row = unicode_track(1, "Song", "曲");
+    row.subtitle_suffix = " | Hard · Unavailable".into();
+    row.duration = Some(Duration::from_secs(42));
+    for use_unicode_titles in [false, true] {
+        for use_unicode_artists in [false, true] {
+            row.apply_name_preferences(TrackNamePreferences {
+                use_unicode_titles,
+                use_unicode_artists,
+            });
+            assert_eq!(row.title, if use_unicode_titles { "曲" } else { "Song" });
+            assert_eq!(
+                row.artist,
+                if use_unicode_artists {
+                    "演奏者"
+                } else {
+                    "Artist"
+                }
+            );
+            assert_eq!(row.subtitle, format!("{} | Hard · Unavailable", row.artist));
+            assert_eq!(row.duration, Some(Duration::from_secs(42)));
+            assert_eq!(row.cover_beatmap_id, Some(101));
+        }
+    }
+    row.title_original = Some(" \t".into());
+    row.artist_unicode = Some("\n".into());
+    for enabled in [false, true] {
+        row.apply_name_preferences(TrackNamePreferences {
+            use_unicode_titles: enabled,
+            use_unicode_artists: enabled,
+        });
+        assert_eq!((&*row.title, &*row.artist), ("曲", "Artist"));
+    }
+    row.title_unicode = None;
+    row.artist_original = None;
+    row.apply_name_preferences(TrackNamePreferences::default());
+    assert_eq!(
+        (&*row.title, &*row.artist),
+        ("Unknown title", "Unknown artist")
+    );
+}
+
+#[test]
+fn rapid_changes_reorder_library_keep_queue_order_and_use_current_values_for_late_rows() {
+    let (mut state, updates) = crate::controller::tests::controller();
+    let mut selected = unicode_track(1, "Zulu", "Alpha");
+    selected.duration = Some(Duration::from_secs(42));
+    state.replace_tracks(
+        vec![selected.clone(), unicode_track(2, "Alpha", "Zulu")],
+        false,
+    );
+    state.command(AppCommand::SelectTrack(Some(1)));
+    crate::controller::tests::set_current_track(&mut state, selected);
+    let first_q =
+        crate::controller::tests::queue_item(&mut state, unicode_track(2, "Alpha", "Zulu"), 1);
+    let second_q =
+        crate::controller::tests::queue_item(&mut state, unicode_track(1, "Zulu", "Alpha"), 2);
+    state.upcoming.entries = vec![first_q, second_q];
+    let generation = state.media.generation;
+    for preferences in [
+        TrackNamePreferences {
+            use_unicode_titles: true,
+            use_unicode_artists: false,
+        },
+        TrackNamePreferences {
+            use_unicode_titles: true,
+            use_unicode_artists: true,
+        },
+        TrackNamePreferences {
+            use_unicode_titles: false,
+            use_unicode_artists: true,
+        },
+        TrackNamePreferences {
+            use_unicode_titles: true,
+            use_unicode_artists: true,
+        },
+    ] {
+        state.command(AppCommand::SetTrackNamePreferences(preferences));
+        assert_eq!(state.library.selected, Some(1));
+        assert_eq!(state.media.generation, generation);
+        assert_eq!(
+            state.player.current_track(&state.tracks).unwrap().duration,
+            Some(Duration::from_secs(42))
+        );
+        assert_eq!(
+            state
+                .upcoming
+                .project_view(&state.tracks)
+                .entries
+                .iter()
+                .map(|row| row.audio_source_id)
+                .collect::<Vec<_>>(),
+            [Some(2), Some(1)]
+        );
+    }
+    assert_eq!(state.library.track_ids.first().copied(), Some(1));
+    assert_eq!(
+        state.player.selected_track(&state.tracks).unwrap().title,
+        "Alpha"
+    );
+    updates.lock().unwrap().clear();
+    state.replace_tracks(
+        vec![
+            unicode_track(1, "Zulu", "Alpha"),
+            unicode_track(2, "Alpha", "Zulu"),
+        ],
+        false,
+    );
+    let first_library = state.library.project_tracks(&state.tracks);
+    assert_eq!(first_library.first().unwrap().title, "Alpha");
+    assert_eq!(first_library.first().unwrap().artist, "演奏者");
+}
+
+#[test]
+fn loading_playlist_publishes_retained_caption_and_old_wire_fields_default_to_none() {
+    let (mut state, updates) = crate::controller::tests::controller();
+    state.replace_tracks(vec![unicode_track(1, "Song", "曲")], false);
+    state.playlists.view.visible = true;
+    state.playlists.view.active_id = Some(10);
+    state.playlists.view.loading = true;
+    updates.lock().unwrap().clear();
+    state.command(AppCommand::SetTrackNamePreferences(TrackNamePreferences {
+        use_unicode_titles: true,
+        use_unicode_artists: true,
+    }));
+    assert!(state.playlists.view.active.is_none());
+    assert_eq!(state.library.selected, Some(1));
+    assert!(updates.lock().unwrap().iter().any(|update| matches!(update,
+        AppUpdate::TrackSelected(Some(row)) if row.title == "曲" && row.artist == "演奏者")));
+    let item: crate::models::PlaylistItem = serde_json::from_value(serde_json::json!({
+        "id": 1, "playlist_id": 10, "source_kind": "stable", "beatmap_hash": "hash",
+        "title": "Song", "artist": "Artist", "difficulty_name": " ",
+        "beatmap_id": null, "beatmap_set_id": null, "audio_source_id": null, "cover_beatmap_id": null
+    }))
+    .unwrap();
+    assert_eq!(
+        (item.title_unicode.as_ref(), item.artist_unicode.as_ref()),
+        (None, None)
+    );
+    assert_eq!(
+        crate::Track::from_playlist_item(&item).subtitle,
+        "Artist | Unknown difficulty · Unavailable"
+    );
 }

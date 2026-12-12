@@ -65,28 +65,22 @@ fn default_sqlite_path() -> Result<String> {
     Ok(url)
 }
 
+#[cfg(all(any(target_os = "linux", windows), feature = "sqlite"))]
+fn absolute_env_path(name: &str) -> Option<std::path::PathBuf> {
+    env::var_os(name)
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
 #[cfg(all(target_os = "linux", feature = "sqlite"))]
 fn user_data_home() -> Result<std::path::PathBuf> {
-    use std::path::PathBuf;
-
-    env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| {
-            env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .map(|home| home.join(".local/share"))
-        })
+    absolute_env_path("XDG_DATA_HOME")
+        .or_else(|| absolute_env_path("HOME").map(|home| home.join(".local/share")))
         .context("Cannot determine SQLite data directory: set an absolute XDG_DATA_HOME or HOME")
 }
 
 #[cfg(all(windows, feature = "sqlite"))]
 fn user_data_home() -> Result<std::path::PathBuf> {
-    use std::path::PathBuf;
-
-    env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
+    absolute_env_path("LOCALAPPDATA")
         .context("Cannot determine SQLite data directory: set an absolute LOCALAPPDATA")
 }

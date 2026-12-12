@@ -9,6 +9,7 @@ members = [
     "crates/osu-radio-player",
     "crates/radio-core",
     "crates/radio-db",
+    "crates/radio-protocol",
     "crates/radio-scanner",
     "crates/radio-services",
 ]

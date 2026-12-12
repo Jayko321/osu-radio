@@ -1,8 +1,8 @@
 use super::{
-    conversion, send,
+    conversion,
     transform::{self, Published},
 };
-use crate::{Event, EventSender, Snapshot};
+use crate::{Capabilities, Event, EventSender, Snapshot};
 use mpris_server::{
     LoopStatus, Metadata, PlaybackRate, PlaybackStatus, PlayerInterface, RootInterface, Time,
     TrackId, Volume,
@@ -27,6 +27,19 @@ impl Player {
             Ok(())
         } else {
             Err(unsupported().into())
+        }
+    }
+
+    fn send(&self, event: Option<Event>) {
+        if let Some(event) = event {
+            let _ = self.events.send(event);
+        }
+    }
+
+    fn send_if(&self, allowed: impl FnOnce(&Capabilities) -> bool, event: Event) {
+        let allowed = allowed(&self.snapshots.borrow().capabilities);
+        if allowed {
+            let _ = self.events.send(event);
         }
     }
 }
@@ -74,70 +87,32 @@ impl RootInterface for Player {
 #[allow(clippy::unused_async_trait_impl)] // Callbacks only enqueue, and getters read a snapshot.
 impl PlayerInterface for Player {
     async fn next(&self) -> fdo::Result<()> {
-        send(
-            &self.events,
-            self.snapshots
-                .borrow()
-                .capabilities
-                .next
-                .then_some(Event::Next),
-        );
+        self.send_if(|caps| caps.next, Event::Next);
         Ok(())
     }
     async fn previous(&self) -> fdo::Result<()> {
-        send(
-            &self.events,
-            self.snapshots
-                .borrow()
-                .capabilities
-                .previous
-                .then_some(Event::Previous),
-        );
+        self.send_if(|caps| caps.previous, Event::Previous);
         Ok(())
     }
     async fn pause(&self) -> fdo::Result<()> {
-        send(
-            &self.events,
-            self.snapshots
-                .borrow()
-                .capabilities
-                .pause
-                .then_some(Event::Pause),
-        );
+        self.send_if(|caps| caps.pause, Event::Pause);
         Ok(())
     }
     async fn play_pause(&self) -> fdo::Result<()> {
-        let snapshot = self.snapshots.borrow();
-        let allowed = snapshot.capabilities.play || snapshot.capabilities.pause;
-        drop(snapshot);
-        send(&self.events, allowed.then_some(Event::PlayPause));
+        self.send_if(|caps| caps.play || caps.pause, Event::PlayPause);
         Ok(())
     }
     async fn stop(&self) -> fdo::Result<()> {
-        send(
-            &self.events,
-            self.snapshots
-                .borrow()
-                .capabilities
-                .stop
-                .then_some(Event::Stop),
-        );
+        self.send_if(|caps| caps.stop, Event::Stop);
         Ok(())
     }
     async fn play(&self) -> fdo::Result<()> {
-        send(
-            &self.events,
-            self.snapshots
-                .borrow()
-                .capabilities
-                .play
-                .then_some(Event::Play),
-        );
+        self.send_if(|caps| caps.play, Event::Play);
         Ok(())
     }
     async fn seek(&self, offset: Time) -> fdo::Result<()> {
         let event = conversion::relative_seek(&self.snapshots.borrow(), offset.as_micros());
-        send(&self.events, event);
+        self.send(event);
         Ok(())
     }
     async fn set_position(&self, id: TrackId, position: Time) -> fdo::Result<()> {
@@ -147,7 +122,7 @@ impl PlayerInterface for Player {
             id.as_str(),
             position.as_micros(),
         );
-        send(&self.events, event);
+        self.send(event);
         Ok(())
     }
     async fn open_uri(&self, _uri: String) -> fdo::Result<()> {
@@ -163,10 +138,7 @@ impl PlayerInterface for Player {
     }
     async fn set_loop_status(&self, value: LoopStatus) -> zbus::Result<()> {
         self.modes_allowed()?;
-        send(
-            &self.events,
-            Some(Event::SetRepeat(transform::repeat(value))),
-        );
+        let _ = self.events.send(Event::SetRepeat(transform::repeat(value)));
         Ok(())
     }
     async fn rate(&self) -> fdo::Result<PlaybackRate> {
@@ -185,7 +157,7 @@ impl PlayerInterface for Player {
     }
     async fn set_shuffle(&self, value: bool) -> zbus::Result<()> {
         self.modes_allowed()?;
-        send(&self.events, Some(Event::SetShuffle(value)));
+        let _ = self.events.send(Event::SetShuffle(value));
         Ok(())
     }
     async fn metadata(&self) -> fdo::Result<Metadata> {
@@ -197,14 +169,7 @@ impl PlayerInterface for Player {
     async fn set_volume(&self, value: Volume) -> zbus::Result<()> {
         let value = conversion::volume(value)
             .ok_or_else(|| fdo::Error::InvalidArgs("volume must be finite".into()))?;
-        send(
-            &self.events,
-            self.snapshots
-                .borrow()
-                .capabilities
-                .set_volume
-                .then_some(Event::SetVolume(value)),
-        );
+        self.send_if(|caps| caps.set_volume, Event::SetVolume(value));
         Ok(())
     }
     async fn position(&self) -> fdo::Result<Time> {

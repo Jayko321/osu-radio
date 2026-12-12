@@ -1,27 +1,12 @@
 #![allow(clippy::indexing_slicing)]
+use super::playlist_tests::read_request;
 use super::*;
 use crate::models::{DiscoverFolders, FolderDiscoveryEvent};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 async fn request(stream: &mut tokio::net::TcpStream) -> String {
-    let mut header = Vec::new();
-    while !header.ends_with(b"\r\n\r\n") {
-        header.push(stream.read_u8().await.unwrap());
-    }
-    let header = String::from_utf8(header).unwrap();
-    let length = header
-        .lines()
-        .find_map(|line| {
-            line.to_lowercase()
-                .strip_prefix("content-length: ")
-                .map(str::to_owned)
-        })
-        .unwrap_or_default()
-        .parse()
-        .unwrap_or(0);
-    let mut body = vec![0; length];
-    stream.read_exact(&mut body).await.unwrap();
-    header + &String::from_utf8(body).unwrap()
+    let (headers, body) = read_request(stream).await;
+    headers + &String::from_utf8(body).unwrap()
 }
 async fn listener() -> (ApiClient, tokio::net::TcpListener) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

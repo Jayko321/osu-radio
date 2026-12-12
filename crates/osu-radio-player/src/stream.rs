@@ -117,10 +117,14 @@ impl Stream {
             // Retain only an unfinished channel frame; regenerate the rest at this position.
             self.block
                 .truncate((self.channels() - self.channel) % self.channels());
-            self.dsp = None;
-            self.pitch = None;
-            self.active = parameters;
+            self.apply_parameters(parameters);
         }
+    }
+
+    fn apply_parameters(&mut self, parameters: PlaybackParameters) {
+        self.active = parameters;
+        self.dsp = None;
+        self.pitch = None;
     }
 
     fn channels(&self) -> usize {
@@ -269,22 +273,19 @@ impl Stream {
         self.input.drain(..discard * self.channels());
         self.start += discard;
         if self.active != self.requested {
-            self.active = self.requested;
-            self.dsp = None;
-            self.pitch = None;
+            self.apply_parameters(self.requested);
         }
-        let preserving = !self.active.adjust_pitch && self.active.speed != 1.0;
-        let samples = if preserving {
+        let samples = if self.active.speed == 1.0 {
+            self.ensure_input(start + BLOCK);
+            let frames = BLOCK.min(self.decoded.saturating_sub(start));
+            self.window(start, frames)
+        } else if self.active.adjust_pitch {
+            self.render_pitch()
+        } else {
             let mut dsp = self.dsp.take().unwrap_or_else(|| self.start_dsp());
             let output = self.render_dsp(&mut dsp);
             self.dsp = Some(dsp);
             output
-        } else if self.active.adjust_pitch && self.active.speed != 1.0 {
-            self.render_pitch()
-        } else {
-            self.ensure_input(start + BLOCK);
-            let frames = BLOCK.min(self.decoded.saturating_sub(start));
-            self.window(start, frames)
         };
         self.block = samples.into();
         self.step = self.frame_step();

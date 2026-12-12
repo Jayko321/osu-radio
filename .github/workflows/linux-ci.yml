@@ -80,8 +80,6 @@ jobs:
         run: cargo test -p osu-radio-server --no-default-features --features sqlite --locked -- --test-threads=1
       - name: Client unit tests
         run: cargo test -p osu-radio-client --lib --locked -- --test-threads=1
-      - name: Client unit tests with mocks
-        run: cargo test -p osu-radio-client --features mock --lib --locked -- --test-threads=1
       - name: Isolated MPRIS protocol tests
         run: dbus-run-session -- cargo test -p osu-radio-media-controls --test linux --locked -- --ignored --test-threads=1
 
@@ -101,5 +99,3 @@ jobs:
         run: cargo clippy -p radio-core -p radio-scanner -p radio-db -p radio-services -p osu-radio-cli -p osu-radio-server -p osu-radio-player -p osu-radio-client -p osu-radio-media-controls --all-targets --locked -- -D warnings
       - name: Lint server without API docs
         run: cargo clippy -p osu-radio-server --no-default-features --features sqlite --all-targets --locked -- -D warnings
-      - name: Lint client with mocks
-        run: cargo clippy -p osu-radio-client --features mock --all-targets --locked -- -D warnings

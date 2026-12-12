@@ -55,7 +55,7 @@ async fn the_embedded_server_answers_on_the_port_it_reports() {
     assert!(session.base_url().starts_with("http://127.0.0.1:"));
     assert!(!session.base_url().ends_with(":0"));
     assert_eq!(session.api().user_data().await.unwrap().id, 1);
-    assert!(session.api().beatmap_sets().await.unwrap().is_empty());
+    assert!(session.api().search_tracks("").await.unwrap().is_empty());
     let registered = session
         .api()
         .register_osu_folder(&RegisterOsuFolder::labelled(&folder, "Original"))
@@ -125,7 +125,7 @@ async fn the_embedded_server_answers_on_the_port_it_reports() {
     assert_eq!(session.api().osu_folders().await.unwrap(), vec![updated]);
     session.api().remove_osu_folder(id).await.unwrap();
     assert!(session.api().osu_folders().await.unwrap().is_empty());
-    assert!(session.api().beatmap_sets().await.unwrap().is_empty());
+    assert!(session.api().search_tracks("").await.unwrap().is_empty());
     assert_eq!(std::fs::read(marker).unwrap(), b"source stays intact");
     session.shutdown().await.unwrap();
 }

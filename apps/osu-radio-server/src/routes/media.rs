@@ -1,4 +1,4 @@
-use std::{fs::File, io::Read, path::Path};
+use std::{io::Read, path::Path};
 
 use axum::{
     Json,
@@ -7,7 +7,7 @@ use axum::{
     http::header,
     response::{IntoResponse, Response},
 };
-use serde::Serialize;
+use radio_protocol::AudioDuration;
 use tokio::io::AsyncReadExt;
 use tokio_util::io::ReaderStream;
 
@@ -62,12 +62,6 @@ fn audio_file_error(error: std::io::Error) -> ApiError {
     }
 }
 
-#[derive(Serialize)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) struct DurationResponse {
-    duration_ms: Option<u64>,
-}
-
 #[cfg_attr(feature = "docs", utoipa::path(get, path = "/api/beatmaps/{id}/cover",
     params(("id" = i32, Path)), responses((status = OK, content_type = "application/octet-stream", body = Vec<u8>),
     (status = NOT_FOUND, body = crate::error::ApiErrorBody), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))))]
@@ -95,12 +89,12 @@ pub(crate) async fn cover(
 }
 
 #[cfg_attr(feature = "docs", utoipa::path(get, path = "/api/audio-sources/{id}/duration",
-    params(("id" = i32, Path)), responses((status = OK, body = DurationResponse),
+    params(("id" = i32, Path)), responses((status = OK, body = AudioDuration),
     (status = NOT_FOUND, body = crate::error::ApiErrorBody), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))))]
 pub(crate) async fn duration(
     State(state): State<AppState>,
     Id(id): Id<i32>,
-) -> Result<Json<DurationResponse>, ApiError> {
+) -> Result<Json<AudioDuration>, ApiError> {
     let audio = state
         .services()
         .audio_sources()
@@ -108,17 +102,11 @@ pub(crate) async fn duration(
         .await?
         .ok_or_else(|| ApiError::not_found("Audio source not found"))?;
     let duration_ms = radio_services::probe_source_duration(audio.s_type).await?;
-    Ok(Json(DurationResponse { duration_ms }))
+    Ok(Json(AudioDuration { duration_ms }))
 }
 
 fn read_cover(path: &Path) -> Option<Vec<u8>> {
-    if !std::fs::metadata(path).ok()?.is_file() {
-        return None;
-    }
-    let file = File::open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
+    let (file, _) = open_audio_file(path).ok()?;
     let mut bytes = Vec::new();
     file.take(MAX_COVER_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -151,23 +139,7 @@ mod tests {
     #[cfg(feature = "docs")]
     #[tokio::test]
     async fn audio_route_is_in_the_served_openapi_document() {
-        let response = crate::routes::router(empty_state().await)
-            .oneshot(Request::get("/docs").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(response.status(), axum::http::StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-            .await
-            .unwrap();
-        let html = std::str::from_utf8(&body).unwrap();
-        let spec = html
-            .split_once("type=\"application/json\">")
-            .unwrap()
-            .1
-            .split_once("</script>")
-            .unwrap()
-            .0;
-        let document: serde_json::Value = serde_json::from_str(spec).unwrap();
+        let document = crate::test_support::openapi_document(empty_state().await).await;
         let responses = &document["paths"]["/api/audio-sources/{id}/audio"]["get"]["responses"];
         assert!(responses["200"]["content"]["application/octet-stream"].is_object());
         for status in ["400", "404", "500"] {
@@ -333,37 +305,32 @@ mod tests {
             .get_or_insert(&SourceType::Online("https://example.invalid/song".into()))
             .await
             .unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api =
-            osu_radio_client::ApiClient::new(format!("http://{}", listener.local_addr().unwrap()))
-                .unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, crate::routes::router(state))
-                .await
-                .unwrap();
-        });
-        let temporary = api.download_audio(source.id).await.unwrap();
+        let server = crate::test_support::TestServer::start(state).await;
+        let temporary = server.api.download_audio(source.id).await.unwrap();
         let temporary_path = temporary.path().to_owned();
         assert_eq!(std::fs::read(&temporary_path).unwrap(), bytes);
         drop(temporary);
         assert!(!temporary_path.exists());
         assert!(path.exists());
         assert!(
-            api.download_audio(online.id)
+            server
+                .api
+                .download_audio(online.id)
                 .await
                 .unwrap_err()
                 .to_string()
                 .contains("Online audio sources are not supported")
         );
         assert!(
-            api.download_audio(i32::MAX)
+            server
+                .api
+                .download_audio(i32::MAX)
                 .await
                 .unwrap_err()
                 .to_string()
                 .contains("Audio source not found")
         );
-        server.abort();
-        let _ = server.await;
+        server.shutdown().await;
     }
 
     #[tokio::test]

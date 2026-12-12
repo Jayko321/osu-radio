@@ -43,16 +43,14 @@ impl Fixture {
     }
 
     pub fn install(&self, name: &str, entries: &[(&str, &str)]) -> PathBuf {
-        self.install_with_duration(name, entries, 20_000)
+        self.install_stable(name, entries, 20_000, false)
     }
 
-    pub fn install_with_duration(
-        &self,
-        name: &str,
-        entries: &[(&str, &str)],
-        duration_ms: i32,
-    ) -> PathBuf {
-        self.install_stable(name, entries, duration_ms, false)
+    #[cfg(feature = "sqlite")]
+    pub async fn services(&self) -> radio_services::Services {
+        radio_services::Services::connect(self.root.join("library.sqlite").to_str().unwrap())
+            .await
+            .unwrap()
     }
 
     #[cfg(feature = "sqlite")]

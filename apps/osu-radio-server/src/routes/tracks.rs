@@ -1,76 +1,57 @@
-use super::beatmap_sets::LibraryQuery;
+use super::audio_mods::wire_mods_profile;
 use crate::{error::ApiError, state::AppState};
 use axum::{
     Json,
     extract::{Query, State},
 };
-use serde::Serialize;
+use radio_protocol::{LibraryTrack, TrackDifficulty};
+use serde::Deserialize;
 
-#[derive(Debug, Serialize)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) struct TrackResponse {
-    pub audio_source_id: i32,
-    pub last_played_at_ms: Option<i64>,
-    pub volume_percent: Option<u8>,
-    #[cfg_attr(feature = "docs", schema(required = true))]
-    pub mods: Option<super::audio_mods::AudioModsProfile>,
-    pub title: Option<String>,
-    pub title_unicode: Option<String>,
-    pub artist: Option<String>,
-    pub artist_unicode: Option<String>,
-    pub cover_beatmap_id: Option<i32>,
-    pub difficulties: Vec<TrackDifficulty>,
+#[cfg(feature = "docs")]
+const SEARCH_QUERY_DESCRIPTION: &str = "Case-insensitive text search: words, artist/title/creator/author/mapper/diff/source/tag conditions with =, :, != or !:, quoted phrases and quoted exact values ending in !; bpm/star/stars/sr/length accept numeric comparisons; length accepts seconds, m:ss, h:mm:ss, ms/s/m/h. status accepts =, :, !=, !: and ranked/approved/qualified/loved/pending/wip/graveyard/locallymodified/none (comma means OR; negative excludes any matching difficulty); ranked/submitted/created and lastplayed accept =, !=, <, <=, >, >= and : aliases. Dates use UTC year, year-month or year-month-day with -, / or .; equality covers the period. played accepts true/false, yes/no, 1/0 with =, :, !=, !:. lastplayed compares age in s/m/h/d/w (default days), using latest imported osu! play date; unknown dates never match numeric comparisons. Conditions combine with AND; invalid fragments remain literal. A single positive free number also matches online set ID. Blank returns all.";
+
+#[derive(Default, Deserialize)]
+pub(crate) struct LibraryQuery {
+    #[serde(default)]
+    q: String,
 }
 
-#[derive(Debug, Serialize)]
-#[cfg_attr(feature = "docs", derive(utoipa::ToSchema))]
-pub(crate) struct TrackDifficulty {
-    pub osu_last_played_at_ms: Option<i64>,
-    pub beatmap_id: i32,
-    pub beatmap_set_id: i32,
-    pub beatmap_set_online_id: Option<i32>,
-    pub difficulty_name: Option<String>,
-    pub set_has_multiple_audio_sources: bool,
-}
-
-impl From<radio_services::LibraryTrack> for TrackResponse {
-    fn from(track: radio_services::LibraryTrack) -> Self {
-        Self {
-            audio_source_id: track.audio_source_id,
-            last_played_at_ms: track.last_played_at_ms,
-            volume_percent: track.volume_percent,
-            mods: track.mods.map(Into::into),
-            title: track.title,
-            title_unicode: track.title_unicode,
-            artist: track.artist,
-            artist_unicode: track.artist_unicode,
-            cover_beatmap_id: track.cover_beatmap_id,
-            difficulties: track
-                .difficulties
-                .into_iter()
-                .map(|map| TrackDifficulty {
-                    osu_last_played_at_ms: map.osu_last_played_at_ms,
-                    beatmap_id: map.beatmap_id,
-                    beatmap_set_id: map.beatmap_set_id,
-                    beatmap_set_online_id: map.beatmap_set_online_id,
-                    difficulty_name: map.difficulty_name,
-                    set_has_multiple_audio_sources: map.set_has_multiple_audio_sources,
-                })
-                .collect(),
-        }
+pub(super) fn wire_track(track: radio_services::LibraryTrack) -> LibraryTrack {
+    LibraryTrack {
+        audio_source_id: track.audio_source_id,
+        last_played_at_ms: track.last_played_at_ms,
+        volume_percent: track.volume_percent,
+        mods: track.mods.map(wire_mods_profile),
+        title: track.title,
+        title_unicode: track.title_unicode,
+        artist: track.artist,
+        artist_unicode: track.artist_unicode,
+        cover_beatmap_id: track.cover_beatmap_id,
+        difficulties: track
+            .difficulties
+            .into_iter()
+            .map(|map| TrackDifficulty {
+                osu_last_played_at_ms: map.osu_last_played_at_ms,
+                beatmap_id: map.beatmap_id,
+                beatmap_set_id: map.beatmap_set_id,
+                beatmap_set_online_id: map.beatmap_set_online_id,
+                difficulty_name: map.difficulty_name,
+                set_has_multiple_audio_sources: map.set_has_multiple_audio_sources,
+            })
+            .collect(),
     }
 }
 
 #[cfg_attr(feature = "docs", utoipa::path(
     get, path = "/api/tracks", tag = "tracks",
     description = "One row per global audio source, in library order, with every related difficulty. Metadata comes from the lowest beatmap ID; cover from the lowest ID with a stored reference.",
-    params(("q" = Option<String>, Query, description = "Case-insensitive text search: words, artist/title/creator/author/mapper/diff/source/tag conditions with =, :, != or !:, quoted phrases and quoted exact values ending in !; bpm/star/stars/sr/length accept numeric comparisons; length accepts seconds, m:ss, h:mm:ss, ms/s/m/h. status accepts =, :, !=, !: and ranked/approved/qualified/loved/pending/wip/graveyard/locallymodified/none (comma means OR; negative excludes any matching difficulty); ranked/submitted/created and lastplayed accept =, !=, <, <=, >, >= and : aliases. Dates use UTC year, year-month or year-month-day with -, / or .; equality covers the period. played accepts true/false, yes/no, 1/0 with =, :, !=, !:. lastplayed compares age in s/m/h/d/w (default days), using latest imported osu! play date; unknown dates never match numeric comparisons. Conditions combine with AND; invalid fragments remain literal. A single positive free number also matches online set ID. Blank returns all.")),
-    responses((status = OK, body = Vec<TrackResponse>), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))
+    params(("q" = Option<String>, Query, description = SEARCH_QUERY_DESCRIPTION)),
+    responses((status = OK, body = Vec<LibraryTrack>), (status = INTERNAL_SERVER_ERROR, body = crate::error::ApiErrorBody))
 ))]
 pub(crate) async fn list_tracks(
     State(state): State<AppState>,
     Query(query): Query<LibraryQuery>,
-) -> Result<Json<Vec<TrackResponse>>, ApiError> {
+) -> Result<Json<Vec<LibraryTrack>>, ApiError> {
     Ok(Json(
         state
             .services()
@@ -78,7 +59,7 @@ pub(crate) async fn list_tracks(
             .search_tracks(&query.q)
             .await?
             .into_iter()
-            .map(TrackResponse::from)
+            .map(wire_track)
             .collect(),
     ))
 }
@@ -86,8 +67,8 @@ pub(crate) async fn list_tracks(
 #[cfg(all(test, feature = "sqlite"))]
 mod tests {
     use super::*;
-    use crate::test_support::{beatmap_set, state_with};
-    use osu_radio_client::{ApiClient, Track, view_models::library_tracks};
+    use crate::test_support::{TestServer, beatmap_set, state_with};
+    use osu_radio_client::Track;
 
     #[test]
     fn response_fields_preserve_unicode_dates_volume_nulls_and_difficulty_identity() {
@@ -120,7 +101,7 @@ mod tests {
                 },
             ],
         };
-        let actual = serde_json::to_value(TrackResponse::from(populated)).unwrap();
+        let actual = serde_json::to_value(wire_track(populated)).unwrap();
         assert_eq!(
             actual,
             serde_json::json!({
@@ -149,7 +130,7 @@ mod tests {
             difficulties: Vec::new(),
         };
         assert_eq!(
-            serde_json::to_value(TrackResponse::from(empty)).unwrap(),
+            serde_json::to_value(wire_track(empty)).unwrap(),
             serde_json::json!({
                 "audio_source_id": 18, "last_played_at_ms": null, "volume_percent": null, "mods": null, "title": null, "title_unicode": null,
                 "artist": null, "artist_unicode": null, "cover_beatmap_id": null, "difficulties": []
@@ -158,7 +139,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_http_preserves_legacy_tracks_and_every_difficulty() {
+    async fn http_search_returns_tracks_and_every_difficulty() {
         let mut first = beatmap_set(1, "/shared.mp3");
         let metadata = first.beatmaps[0].metadata.as_mut().unwrap();
         metadata.title = Some(" ".into());
@@ -179,43 +160,84 @@ mod tests {
         first.files.extend(separate.files);
         first.beatmaps.extend(separate.beatmaps);
         let state = state_with(&[first, beatmap_set(3, "/shared.mp3")]).await;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let api = ApiClient::new(format!("http://{}", listener.local_addr().unwrap())).unwrap();
-        let server = tokio::spawn(async move {
-            axum::serve(listener, crate::routes::router(state))
-                .await
-                .unwrap();
-        });
-        for query in [
-            "",
-            "rock",
-            "曲",
-            "a+b%_&?# hard",
-            "missing",
-            r#"title="曲" artist!=no tag:a+b%_&?# bpm>=180 bpm<181"#,
+        let server = TestServer::start(state).await;
+        for (query, expected_count, first_difficulties) in [
+            ("", 2, Some(4)),
+            ("rock", 2, Some(4)),
+            ("曲", 1, Some(4)),
+            ("a+b%_&?# hard", 2, Some(4)),
+            ("missing", 0, None),
+            (
+                r#"title="曲" artist!=no tag:a+b%_&?# bpm>=180 bpm<181"#,
+                1,
+                Some(4),
+            ),
         ] {
-            let old = api.search_beatmap_sets(query).await.unwrap();
-            let new = api.search_tracks(query).await.unwrap();
+            let new = server.api.search_tracks(query).await.unwrap();
             let tracks: Vec<_> = new.into_iter().map(Track::from).collect();
-            assert_eq!(tracks, library_tracks(&old), "{query}");
-            if query.starts_with("title=") {
-                assert_eq!(tracks.len(), 1);
-                assert_eq!(tracks[0].difficulties.len(), 4);
-            }
-            if query.is_empty() {
-                assert_eq!(tracks.len(), 2);
-                assert_eq!(tracks[0].difficulties.len(), 4);
-                assert_eq!(tracks[0].title, "曲");
-                assert_eq!(tracks[0].artist, "Unknown artist");
-                assert!(tracks[0].cover_beatmap_id.is_some());
+            assert_eq!(tracks.len(), expected_count, "{query}");
+            if let Some(expected_difficulties) = first_difficulties {
                 assert_eq!(
-                    tracks[0].subtitle,
-                    "Unknown artist | Unknown difficulty, Hard"
+                    tracks[0].difficulties.len(),
+                    expected_difficulties,
+                    "{query}"
+                );
+                assert_eq!(tracks[0].title, "曲", "{query}");
+                assert_eq!(tracks[0].artist, "Unknown artist", "{query}");
+                assert!(tracks[0].cover_beatmap_id.is_some(), "{query}");
+                assert_eq!(
+                    tracks[0].subtitle, "Unknown artist | Unknown difficulty, Hard",
+                    "{query}"
                 );
             }
         }
-        server.abort();
-        let _ = server.await;
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cloned_state_reads_replacements_and_installation_deletion() {
+        let state = state_with(&[beatmap_set(1, "/osu/old.mp3")]).await;
+        let cloned = state.clone();
+        let installation = state
+            .services()
+            .osu_installations()
+            .all()
+            .await
+            .expect("installations should load")
+            .remove(0);
+        state
+            .services()
+            .osu_installations()
+            .replace_snapshot(installation.id, &[beatmap_set(2, "/osu/new.mp3")])
+            .await
+            .expect("replacement should store");
+        let Json(listed) = list_tracks(State(cloned.clone()), Query(LibraryQuery::default()))
+            .await
+            .expect("replacement should be listed");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].difficulties[0].beatmap_set_online_id, Some(2));
+
+        state
+            .services()
+            .osu_installations()
+            .delete(installation.id)
+            .await
+            .expect("installation should delete");
+        let Json(listed) = list_tracks(State(cloned), Query(LibraryQuery::default()))
+            .await
+            .expect("empty library should be listed");
+        assert!(listed.is_empty());
+    }
+
+    #[tokio::test]
+    async fn responds_with_an_empty_list_when_nothing_is_stored() {
+        let state = state_with(&[]).await;
+
+        let Json(listed) = list_tracks(State(state), Query(LibraryQuery::default()))
+            .await
+            .expect("tracks should be listed");
+
+        assert!(listed.is_empty());
     }
 
     #[tokio::test]
@@ -228,21 +250,8 @@ mod tests {
         for query in ["rock", "rock hard", "星", "does-not-exist-zzzz", ""] {
             let mut results = Vec::new();
             for sample in 0..6 {
-                let sets = state
-                    .services()
-                    .beatmap_sets()
-                    .search_with_audio_sources(query)
-                    .await
-                    .unwrap();
                 let start = Instant::now();
-                let old: Vec<_> = sets
-                    .into_iter()
-                    .map(super::super::beatmap_sets::BeatmapSetResponse::from)
-                    .collect();
-                let old_json = serde_json::to_vec(&old).unwrap();
-                let old_time = start.elapsed();
-                let start = Instant::now();
-                let Json(new) = list_tracks(
+                let Json(tracks) = list_tracks(
                     State(state.clone()),
                     Query(LibraryQuery { q: query.into() }),
                 )
@@ -250,33 +259,25 @@ mod tests {
                 .unwrap();
                 let service_and_dto = start.elapsed();
                 let start = Instant::now();
-                let new_json = serde_json::to_vec(&new).unwrap();
-                let new_time = start.elapsed();
-                let old: Vec<osu_radio_client::BeatmapSet> =
-                    serde_json::from_slice(&old_json).unwrap();
-                let new: Vec<osu_radio_client::models::LibraryTrack> =
-                    serde_json::from_slice(&new_json).unwrap();
-                assert_eq!(
-                    library_tracks(&old),
-                    new.into_iter().map(Track::from).collect::<Vec<_>>()
-                );
+                let json = serde_json::to_vec(&tracks).unwrap();
+                let serialize_time = start.elapsed();
+                let decoded: Vec<osu_radio_client::models::LibraryTrack> =
+                    serde_json::from_slice(&json).unwrap();
+                assert_eq!(decoded.len(), tracks.len());
                 if sample != 0 {
                     results.push((
-                        old_time.as_secs_f64() * 1000.,
-                        new_time.as_secs_f64() * 1000.,
+                        serialize_time.as_secs_f64() * 1000.,
                         service_and_dto.as_secs_f64() * 1000.,
                     ));
                 }
             }
-            let mut old: Vec<_> = results.iter().map(|r| r.0).collect();
-            let mut new: Vec<_> = results.iter().map(|r| r.1).collect();
-            let mut service: Vec<_> = results.iter().map(|r| r.2).collect();
-            old.sort_by(f64::total_cmp);
-            new.sort_by(f64::total_cmp);
+            let mut serialize: Vec<_> = results.iter().map(|r| r.0).collect();
+            let mut service: Vec<_> = results.iter().map(|r| r.1).collect();
+            serialize.sort_by(f64::total_cmp);
             service.sort_by(f64::total_cmp);
             eprintln!(
-                "q={query:?} old_dto_serialize_ms={:.3} new_serialize_ms={:.3} tracks_service_dto_ms={:.3}",
-                old[2], new[2], service[2]
+                "q={query:?} serialize_ms={:.3} tracks_service_dto_ms={:.3}",
+                serialize[2], service[2]
             );
         }
     }

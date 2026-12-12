@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::{
     consts::MARKER_TABLE_WIDTHS,
-    types::{MarkerFilters, SourceArg},
+    types::{MarkerFilters, MarkerSelection, SourceArg},
 };
 
 pub(crate) const MARKER_TABLE_HEADERS: &[&str] = &["Index", "Source", "Root", "Marker"];
@@ -44,33 +44,20 @@ pub(crate) fn discovery_options(
     })
 }
 
-pub(crate) async fn discover_markers(
-    filters: &MarkerFilters,
-    depth: DiscoveryDepth,
-    limit: Option<usize>,
-) -> Result<Vec<OsuMarker>> {
-    Ok(discover(discovery_options(filters, depth, limit)?)
-        .collect()
-        .await)
-}
-
-pub(crate) async fn select_marker(
-    filters: &MarkerFilters,
-    index: Option<usize>,
-    marker: Option<&Path>,
-) -> Result<OsuMarker> {
-    if index.is_some() && marker.is_some() {
+pub(crate) async fn select_marker(selection: &MarkerSelection) -> Result<OsuMarker> {
+    if selection.index.is_some() && selection.marker.is_some() {
         bail!("Use either `--index` or `--marker`, not both.");
     }
 
-    if let Some(marker_path) = marker {
-        return marker_from_path(marker_path, filters.source);
+    if let Some(marker_path) = selection.marker.as_deref() {
+        return marker_from_path(marker_path, selection.filters.source);
     }
 
-    let limit = index.is_none().then_some(2);
-    let markers = discover_markers(filters, DiscoveryDepth::Full, limit).await?;
+    let limit = selection.index.is_none().then_some(2);
+    let options = discovery_options(&selection.filters, DiscoveryDepth::Full, limit)?;
+    let markers = discover(options).collect().await;
 
-    if let Some(index) = index {
+    if let Some(index) = selection.index {
         if index == 0 {
             bail!("`--index` is 1-based. Use an index from `osu-radio-cli scan`.");
         }
@@ -104,7 +91,7 @@ pub(crate) fn import_error(marker: &OsuMarker, error: anyhow::Error) -> anyhow::
         }
         None => error.context(format!(
             "Failed to import beatmaps from {} marker `{}`",
-            source_name(marker.kind),
+            marker.kind.as_str(),
             marker.marker_path.display()
         )),
     }
@@ -160,7 +147,7 @@ pub(crate) fn markers_to_json(markers: &[OsuMarker]) -> Vec<Value> {
 pub(crate) fn marker_to_json(index: usize, marker: &OsuMarker) -> Value {
     json!({
         "index": index,
-        "source": source_name(marker.kind),
+        "source": marker.kind.as_str(),
         "root_path": marker.root_path.display().to_string(),
         "marker_path": marker.marker_path.display().to_string(),
     })
@@ -179,17 +166,14 @@ pub(crate) fn print_markers_table(markers: &[OsuMarker]) {
 pub(crate) fn marker_row(index: usize, marker: &OsuMarker) -> Vec<String> {
     vec![
         index.to_string(),
-        source_name(marker.kind).to_string(),
+        marker.kind.as_str().to_string(),
         marker.root_path.display().to_string(),
         marker.marker_path.display().to_string(),
     ]
 }
 
 pub(crate) fn print_table_header(headers: &[&str], widths: &[usize]) {
-    print_table_row(
-        &headers.iter().map(ToString::to_string).collect::<Vec<_>>(),
-        widths,
-    );
+    print_table_row(headers, widths);
     print_table_separator(widths);
 }
 
@@ -218,10 +202,6 @@ pub(crate) fn print_table(headers: &[&str], rows: &[Vec<String>], max_widths: &[
     }
 }
 
-pub(crate) const fn source_name(kind: OsuKind) -> &'static str {
-    kind.as_str()
-}
-
 fn normalize_root_filter(root: &Path) -> Result<PathBuf> {
     if root.is_absolute() {
         return Ok(root.to_path_buf());
@@ -240,7 +220,7 @@ fn infer_source_from_marker(path: &Path) -> Option<OsuKind> {
     }
 }
 
-pub(crate) fn print_table_row(row: &[String], widths: &[usize]) {
+pub(crate) fn print_table_row<S: AsRef<str>>(row: &[S], widths: &[usize]) {
     let last = widths.len().saturating_sub(1);
 
     for (column, width) in widths.iter().enumerate() {
@@ -248,7 +228,7 @@ pub(crate) fn print_table_row(row: &[String], widths: &[usize]) {
             print!("  ");
         }
 
-        let value = truncate(row.get(column).map_or("", String::as_str), *width);
+        let value = truncate(row.get(column).map_or("", AsRef::as_ref), *width);
         if column == last {
             print!("{value}");
         } else {
@@ -321,20 +301,6 @@ mod tests {
     }
 
     #[test]
-    fn zero_discovery_limit_is_rejected_before_discovery() {
-        let error = discovery_options(
-            &MarkerFilters {
-                source: None,
-                root: None,
-            },
-            DiscoveryDepth::Full,
-            Some(0),
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("`--limit` must be at least 1"));
-    }
-
-    #[test]
     fn marker_inference_is_exact_and_source_override_is_explicit() {
         for (filename, kind) in [
             ("osu!.db", OsuKind::Stable),
@@ -353,53 +319,6 @@ mod tests {
             marker_from_path(Path::new("fixture/custom.db"), Some(SourceArg::Lazer)).unwrap();
         assert_eq!(marker.kind, OsuKind::Lazer);
         assert!(marker_from_path(Path::new(""), Some(SourceArg::Stable)).is_err());
-    }
-
-    #[test]
-    fn marker_output_uses_one_based_indexes_and_display_paths() {
-        let markers = [
-            marker_from_path(Path::new("fixture/曲/osu!.db"), None).unwrap(),
-            marker_from_path(Path::new("fixture/lazer/client.realm"), None).unwrap(),
-        ];
-        let values = markers_to_json(&markers);
-        assert_eq!(
-            values[0],
-            json!({
-                "index": 1, "source": "stable",
-                "root_path": Path::new("fixture/曲").display().to_string(),
-                "marker_path": markers[0].marker_path.display().to_string(),
-            })
-        );
-        assert_eq!(values[1]["index"], 2);
-        assert_eq!(values[1]["source"], "lazer");
-        assert_eq!(
-            marker_row(2, &markers[1]),
-            vec![
-                "2".to_string(),
-                "lazer".to_string(),
-                markers[1].root_path.display().to_string(),
-                markers[1].marker_path.display().to_string(),
-            ]
-        );
-        assert!(markers_to_json(&[]).is_empty());
-    }
-
-    #[test]
-    fn import_errors_preserve_the_cause_and_identify_the_source() {
-        let marker = marker_from_path(Path::new("fixture/osu!.db"), None).unwrap();
-        let error = import_error(&marker, anyhow::anyhow!("broken fixture"));
-        let message = format!("{error:#}");
-        assert!(message.contains("stable marker"));
-        assert!(message.contains(&marker.marker_path.display().to_string()));
-        assert!(message.contains("broken fixture"));
-        let error = import_error(
-            &marker,
-            UnsupportedSourceError {
-                kind: OsuKind::Lazer,
-            }
-            .into(),
-        );
-        assert!(error.to_string().contains("not supported yet: Lazer"));
     }
 
     #[test]

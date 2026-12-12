@@ -28,6 +28,36 @@ use repositories::{
 pub use repositories::{RegisteredInstallation, metadata_hash};
 use sea_orm::TransactionTrait;
 
+macro_rules! repository_accessors {
+    ($executor:ident) => {
+        repository_accessors!(
+            $executor,
+            audio_mods => AudioModsRepository,
+            audio_sources => AudioSourceRepository,
+            audio_volume => AudioVolumeRepository,
+            beatmap_metadata => BeatmapMetadataRepository,
+            beatmap_sets => BeatmapSetRepository,
+            beatmaps => BeatmapRepository,
+            listening_history => ListeningHistoryRepository,
+            osu_installations => OsuInstallationRepository,
+            playlists => PlaylistRepository,
+            queue => QueueRepository,
+            tags => TagRepository,
+            user_data => UserDataRepository,
+        );
+    };
+    ($executor:ident, $($method:ident => $repo:ident),* $(,)?) => {
+        $(
+            #[must_use]
+            pub const fn $method(&self) -> $repo<'_> {
+                $repo {
+                    connection: sea_orm::DatabaseExecutor::$executor(&self.connection),
+                }
+            }
+        )*
+    };
+}
+
 /// Cloneable pool handle. Domain operations are exposed by concrete repositories.
 #[derive(Clone)]
 pub struct Database {
@@ -35,24 +65,6 @@ pub struct Database {
 }
 
 impl Database {
-    #[must_use]
-    pub const fn audio_mods(&self) -> AudioModsRepository<'_> {
-        AudioModsRepository {
-            connection: sea_orm::DatabaseExecutor::Connection(&self.connection),
-        }
-    }
-    #[must_use]
-    pub const fn audio_volume(&self) -> AudioVolumeRepository<'_> {
-        AudioVolumeRepository {
-            connection: sea_orm::DatabaseExecutor::Connection(&self.connection),
-        }
-    }
-    #[must_use]
-    pub const fn listening_history(&self) -> ListeningHistoryRepository<'_> {
-        ListeningHistoryRepository {
-            connection: sea_orm::DatabaseExecutor::Connection(&self.connection),
-        }
-    }
     /// Opens the pool without modifying the schema, so legacy databases can be reset explicitly.
     pub async fn connect(database_url: &str) -> Result<Self> {
         Ok(Self {
@@ -97,60 +109,7 @@ impl Database {
         Ok(Transaction { connection })
     }
 
-    #[must_use]
-    pub const fn user_data(&self) -> UserDataRepository<'_> {
-        UserDataRepository {
-            connection: sea_orm::DatabaseExecutor::Connection(&self.connection),
-        }
-    }
-    #[must_use]
-    pub const fn osu_installations(&self) -> OsuInstallationRepository<'_> {
-        OsuInstallationRepository {
-            connection: sea_orm::DatabaseExecutor::Connection(&self.connection),
-        }
-    }
-    #[must_use]
-    pub const fn beatmap_sets(&self) -> BeatmapSetRepository<'_> {
-        BeatmapSetRepository {
-            connection: sea_orm::DatabaseExecutor::Connection(&self.connection),
-        }
-    }
-    #[must_use]
-    pub const fn beatmaps(&self) -> BeatmapRepository<'_> {
-        BeatmapRepository {
-            connection: sea_orm::DatabaseExecutor::Connection(&self.connection),
-        }
-    }
-    #[must_use]
-    pub const fn beatmap_metadata(&self) -> BeatmapMetadataRepository<'_> {
-        BeatmapMetadataRepository {
-            connection: sea_orm::DatabaseExecutor::Connection(&self.connection),
-        }
-    }
-    #[must_use]
-    pub const fn tags(&self) -> TagRepository<'_> {
-        TagRepository {
-            connection: sea_orm::DatabaseExecutor::Connection(&self.connection),
-        }
-    }
-    #[must_use]
-    pub const fn queue(&self) -> QueueRepository<'_> {
-        QueueRepository {
-            connection: sea_orm::DatabaseExecutor::Connection(&self.connection),
-        }
-    }
-    #[must_use]
-    pub const fn playlists(&self) -> PlaylistRepository<'_> {
-        PlaylistRepository {
-            connection: sea_orm::DatabaseExecutor::Connection(&self.connection),
-        }
-    }
-    #[must_use]
-    pub const fn audio_sources(&self) -> AudioSourceRepository<'_> {
-        AudioSourceRepository {
-            connection: sea_orm::DatabaseExecutor::Connection(&self.connection),
-        }
-    }
+    repository_accessors!(Connection);
 }
 
 /// Transaction-bound repositories never fall back to the connection pool.
@@ -160,24 +119,6 @@ pub struct Transaction {
 }
 
 impl Transaction {
-    #[must_use]
-    pub const fn audio_mods(&self) -> AudioModsRepository<'_> {
-        AudioModsRepository {
-            connection: sea_orm::DatabaseExecutor::Transaction(&self.connection),
-        }
-    }
-    #[must_use]
-    pub const fn audio_volume(&self) -> AudioVolumeRepository<'_> {
-        AudioVolumeRepository {
-            connection: sea_orm::DatabaseExecutor::Transaction(&self.connection),
-        }
-    }
-    #[must_use]
-    pub const fn listening_history(&self) -> ListeningHistoryRepository<'_> {
-        ListeningHistoryRepository {
-            connection: sea_orm::DatabaseExecutor::Transaction(&self.connection),
-        }
-    }
     pub async fn commit(self) -> Result<()> {
         self.connection.commit().await?;
         Ok(())
@@ -188,60 +129,7 @@ impl Transaction {
         Ok(())
     }
 
-    #[must_use]
-    pub const fn user_data(&self) -> UserDataRepository<'_> {
-        UserDataRepository {
-            connection: sea_orm::DatabaseExecutor::Transaction(&self.connection),
-        }
-    }
-    #[must_use]
-    pub const fn osu_installations(&self) -> OsuInstallationRepository<'_> {
-        OsuInstallationRepository {
-            connection: sea_orm::DatabaseExecutor::Transaction(&self.connection),
-        }
-    }
-    #[must_use]
-    pub const fn beatmap_sets(&self) -> BeatmapSetRepository<'_> {
-        BeatmapSetRepository {
-            connection: sea_orm::DatabaseExecutor::Transaction(&self.connection),
-        }
-    }
-    #[must_use]
-    pub const fn beatmaps(&self) -> BeatmapRepository<'_> {
-        BeatmapRepository {
-            connection: sea_orm::DatabaseExecutor::Transaction(&self.connection),
-        }
-    }
-    #[must_use]
-    pub const fn beatmap_metadata(&self) -> BeatmapMetadataRepository<'_> {
-        BeatmapMetadataRepository {
-            connection: sea_orm::DatabaseExecutor::Transaction(&self.connection),
-        }
-    }
-    #[must_use]
-    pub const fn tags(&self) -> TagRepository<'_> {
-        TagRepository {
-            connection: sea_orm::DatabaseExecutor::Transaction(&self.connection),
-        }
-    }
-    #[must_use]
-    pub const fn queue(&self) -> QueueRepository<'_> {
-        QueueRepository {
-            connection: sea_orm::DatabaseExecutor::Transaction(&self.connection),
-        }
-    }
-    #[must_use]
-    pub const fn playlists(&self) -> PlaylistRepository<'_> {
-        PlaylistRepository {
-            connection: sea_orm::DatabaseExecutor::Transaction(&self.connection),
-        }
-    }
-    #[must_use]
-    pub const fn audio_sources(&self) -> AudioSourceRepository<'_> {
-        AudioSourceRepository {
-            connection: sea_orm::DatabaseExecutor::Transaction(&self.connection),
-        }
-    }
+    repository_accessors!(Transaction);
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@ pub(crate) struct Condition {
     pub phrase: bool,
 }
 
+#[derive(Default)]
 pub(crate) struct Search {
     pub conditions: Vec<Condition>,
     pub numeric: Vec<NumericCriterion>,
@@ -23,13 +24,9 @@ pub(crate) struct Search {
     pub numeric_condition: Option<usize>,
 }
 
-// All slice offsets come from char_indices or from an ASCII operator found in the same string.
-#[allow(
-    clippy::string_slice,
-    clippy::arithmetic_side_effects,
-    clippy::too_many_lines
-)]
-pub(crate) fn parse(query: &str) -> Search {
+// All slice offsets come from char_indices in the same string.
+#[allow(clippy::string_slice)]
+fn tokenize(query: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
     let mut start = None;
     let mut quoted = false;
@@ -52,98 +49,94 @@ pub(crate) fn parse(query: &str) -> Search {
             tokens.push(&query[start..]);
         }
     }
-    let mut conditions = Vec::new();
-    let mut numeric = Vec::new();
-    let mut statuses = Vec::new();
-    let mut dates = Vec::new();
-    let mut played = Vec::new();
-    let mut ages = Vec::new();
-    let mut free = Vec::new();
-    for token in tokens {
-        if let Some((name, op, value)) = parts(token) {
-            let recognized = match name.to_ascii_lowercase().as_str() {
-                "status" if matches!(op, Comparison::Equal | Comparison::NotEqual) => {
-                    let values: Vec<_> = value.split(',').map(str::to_ascii_lowercase).collect();
-                    if values.iter().all(|v| {
-                        v == "none" || v.parse::<radio_core::import_types::BeatmapStatus>().is_ok()
-                    }) {
-                        statuses.push((values, op == Comparison::NotEqual));
-                        true
-                    } else {
-                        false
-                    }
-                }
-                "ranked" | "submitted" | "created" => {
-                    if let Some((start, end)) = date_period(value) {
-                        dates.push(DateCriterion {
-                            field: if name.eq_ignore_ascii_case("ranked") {
-                                DateField::Ranked
-                            } else {
-                                DateField::Submitted
-                            },
-                            comparison: op,
-                            start,
-                            end,
-                        });
-                        true
-                    } else {
-                        false
-                    }
-                }
-                "played" if matches!(op, Comparison::Equal | Comparison::NotEqual) => {
-                    let value = match value.to_ascii_lowercase().as_str() {
-                        "true" | "yes" | "1" => Some(true),
-                        "false" | "no" | "0" => Some(false),
-                        _ => None,
-                    };
-                    value.is_some_and(|value| {
-                        played.push(value ^ (op == Comparison::NotEqual));
-                        true
-                    })
-                }
-                "lastplayed" => {
-                    if let Some((whole, fractional)) = parse_duration(value, true) {
-                        ages.push((op, whole, fractional));
-                        true
-                    } else {
-                        false
-                    }
-                }
-                _ => false,
-            };
-            if recognized {
-                continue;
+    tokens
+}
+
+fn parse_structured(token: &str, search: &mut Search) -> bool {
+    let Some((name, op, value)) = parts(token) else {
+        return false;
+    };
+    match name.to_ascii_lowercase().as_str() {
+        "status" if matches!(op, Comparison::Equal | Comparison::NotEqual) => {
+            let values: Vec<_> = value.split(',').map(str::to_ascii_lowercase).collect();
+            if values.iter().all(|v| {
+                v == "none" || v.parse::<radio_core::import_types::BeatmapStatus>().is_ok()
+            }) {
+                search.statuses.push((values, op == Comparison::NotEqual));
+                true
+            } else {
+                false
             }
         }
-        if let Some(criterion) = parse_numeric(token) {
-            numeric.push(criterion);
+        "ranked" | "submitted" | "created" => date_period(value).is_some_and(|(start, end)| {
+            search.dates.push(DateCriterion {
+                field: if name.eq_ignore_ascii_case("ranked") {
+                    DateField::Ranked
+                } else {
+                    DateField::Submitted
+                },
+                comparison: op,
+                start,
+                end,
+            });
+            true
+        }),
+        "played" if matches!(op, Comparison::Equal | Comparison::NotEqual) => {
+            let parsed = match value.to_ascii_lowercase().as_str() {
+                "true" | "yes" | "1" => Some(true),
+                "false" | "no" | "0" => Some(false),
+                _ => None,
+            };
+            parsed.is_some_and(|value| {
+                search.played.push(value ^ (op == Comparison::NotEqual));
+                true
+            })
+        }
+        "lastplayed" => parse_duration(value, true).is_some_and(|(whole, fractional)| {
+            search.ages.push((op, whole, fractional));
+            true
+        }),
+        _ => false,
+    }
+}
+
+// Slice offset comes from an ASCII '=' or ':' delimiter found in the same token.
+#[allow(clippy::string_slice, clippy::arithmetic_side_effects)]
+fn parse_text_field(token: &str) -> Option<(TextField, bool, &str, bool, bool)> {
+    let pos = token.find(['=', ':'])?;
+    let (name, negative) = token[..pos]
+        .strip_suffix('!')
+        .map_or((&token[..pos], false), |name| (name, true));
+    let field = match name.to_ascii_lowercase().as_str() {
+        "artist" => TextField::Artist,
+        "title" => TextField::Title,
+        "creator" | "author" | "mapper" => TextField::Mapper,
+        "diff" => TextField::Difficulty,
+        "source" => TextField::Source,
+        "tag" => TextField::Tag,
+        _ => return None,
+    };
+    let (value, phrase, exact) = value_parts(&token[pos + 1..])?;
+    Some((field, negative, value, phrase, exact))
+}
+
+pub(crate) fn parse(query: &str) -> Search {
+    let mut search = Search::default();
+    let mut free = Vec::new();
+    for token in tokenize(query) {
+        if parse_structured(token, &mut search) {
             continue;
         }
-        let field = token.find(['=', ':']).and_then(|pos| {
-            let (name, op) = token[..pos]
-                .strip_suffix('!')
-                .map_or((&token[..pos], false), |name| (name, true));
-            let field = match name.to_ascii_lowercase().as_str() {
-                "artist" => TextField::Artist,
-                "title" => TextField::Title,
-                "creator" | "author" | "mapper" => TextField::Mapper,
-                "diff" => TextField::Difficulty,
-                "source" => TextField::Source,
-                "tag" => TextField::Tag,
-                _ => return None,
-            };
-            Some((field, op, &token[pos + 1..]))
-        });
-        let parsed = field.and_then(|(field, negative, value)| {
-            value_parts(value).map(|(value, phrase, exact)| (field, negative, value, phrase, exact))
-        });
-        if parsed.is_none()
-            && value_parts(token).is_none()
-            && token.chars().any(char::is_whitespace)
-        {
+        if let Some(criterion) = parse_numeric(token) {
+            search.numeric.push(criterion);
+            continue;
+        }
+        let parsed = parse_text_field(token);
+        let free_parts = value_parts(token);
+        if parsed.is_none() && free_parts.is_none() && token.chars().any(char::is_whitespace) {
             for part in token.split_whitespace() {
-                free.push((conditions.len(), part));
-                conditions.push(Condition {
+                free.push((search.conditions.len(), part));
+                search.conditions.push(Condition {
                     criterion: TextCriterion {
                         field: TextField::Any,
                         value: part.to_lowercase(),
@@ -156,11 +149,11 @@ pub(crate) fn parse(query: &str) -> Search {
             continue;
         }
         let (field, negative, value, phrase, exact) = parsed.unwrap_or_else(|| {
-            free.push((conditions.len(), token));
-            let (value, phrase, exact) = value_parts(token).unwrap_or((token, false, false));
+            free.push((search.conditions.len(), token));
+            let (value, phrase, exact) = free_parts.unwrap_or((token, false, false));
             (TextField::Any, false, value, phrase, exact)
         });
-        conditions.push(Condition {
+        search.conditions.push(Condition {
             criterion: TextCriterion {
                 field,
                 value: value.to_lowercase(),
@@ -170,29 +163,15 @@ pub(crate) fn parse(query: &str) -> Search {
             phrase,
         });
     }
-    let online = if let [(index, token)] = free.as_slice() {
-        if token.bytes().all(|b| b.is_ascii_digit()) {
-            token
-                .parse::<i32>()
-                .ok()
-                .filter(|n| *n > 0)
-                .map(|id| (*index, id))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    Search {
-        conditions,
-        numeric,
-        statuses,
-        dates,
-        played,
-        ages,
-        online_id: online.map(|(_, id)| id),
-        numeric_condition: online.map(|(index, _)| index),
+    if let [(index, token)] = free.as_slice()
+        && token.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(id) = token.parse::<i32>()
+        && id > 0
+    {
+        search.online_id = Some(id);
+        search.numeric_condition = Some(*index);
     }
+    search
 }
 
 fn parse_numeric(token: &str) -> Option<NumericCriterion> {
@@ -239,30 +218,31 @@ fn parts(token: &str) -> Option<(&str, Comparison, &str)> {
     .find_map(|(prefix, op)| suffix.strip_prefix(prefix).map(|v| (name, op, v)))
 }
 
-#[allow(clippy::indexing_slicing)] // Lengths are checked before indexing.
 fn date_period(value: &str) -> Option<(i64, i64)> {
     use chrono::NaiveDate;
     let pieces: Vec<_> = value.split(['-', '/', '.']).collect();
-    if pieces.is_empty()
-        || pieces.len() > 3
-        || pieces[0].len() != 4
-        || pieces
-            .iter()
-            .any(|p| !p.bytes().all(|b| b.is_ascii_digit()))
+    if pieces
+        .iter()
+        .any(|p| !p.bytes().all(|b| b.is_ascii_digit()))
     {
         return None;
     }
-    if pieces.len() > 1 && (pieces[1].len() != 2) {
-        return None;
-    }
-    if pieces.len() > 2
-        && (pieces[2].len() != 2 || value.chars().nth(7)? != value.chars().nth(4)?)
-    {
-        return None;
-    }
-    let year: i32 = pieces[0].parse().ok()?;
-    let month: u32 = pieces.get(1).map_or(Some(1), |v| v.parse().ok())?;
-    let day = pieces.get(2).map_or(Some(1), |v| v.parse().ok())?;
+    let (year, month, day) = match pieces.as_slice() {
+        [y] if y.len() == 4 => (*y, "1", "1"),
+        [y, m] if y.len() == 4 && m.len() == 2 => (*y, *m, "1"),
+        [y, m, d]
+            if y.len() == 4
+                && m.len() == 2
+                && d.len() == 2
+                && value.as_bytes().get(4) == value.as_bytes().get(7) =>
+        {
+            (*y, *m, *d)
+        }
+        _ => return None,
+    };
+    let year: i32 = year.parse().ok()?;
+    let month: u32 = month.parse().ok()?;
+    let day: u32 = day.parse().ok()?;
     let start = NaiveDate::from_ymd_opt(year, month, day)?;
     let end = match pieces.len() {
         1 => NaiveDate::from_ymd_opt(year.checked_add(1)?, 1, 1)?,

@@ -28,17 +28,11 @@ impl PlaylistRepository<'_> {
     // One statement covers every playlist; neither item labels nor PNG bytes are loaded.
     async fn summaries(&self, id: Option<i32>) -> Result<Vec<PlaylistSummary>> {
         let filter = if id.is_some() {
-            #[cfg(feature = "postgres")]
-            {
-                "WHERE p.id = $1"
-            }
-            #[cfg(feature = "sqlite")]
-            {
-                "WHERE p.id = ?"
-            }
+            format!("WHERE p.id = {}", super::param(1))
         } else {
-            ""
+            String::new()
         };
+        let candidate = playable_candidate_sql("first_item");
         let statement = sea_orm::Statement::from_sql_and_values(
             self.connection.get_database_backend(),
             format!(
@@ -50,14 +44,7 @@ impl PlaylistRepository<'_> {
                 FROM playlists p \
                 LEFT JOIN playlist_items first_item ON first_item.id = \
                     (SELECT MIN(item.id) FROM playlist_items item WHERE item.playlist_id = p.id) \
-                LEFT JOIN beatmaps b ON b.id = \
-                    (SELECT MIN(candidate.id) FROM beatmaps candidate \
-                    JOIN beatmap_sets s ON s.id = candidate.beatmap_set_id \
-                    JOIN osu_installations i ON i.id = s.installation_id \
-                    JOIN audio_sources a ON a.id = candidate.audio_source_id \
-                    WHERE ((first_item.hash_kind = 'source' AND candidate.hash = first_item.beatmap_hash) \
-                    OR (first_item.hash_kind = 'md5' AND candidate.md5_hash = first_item.beatmap_hash)) AND i.kind = first_item.source_kind \
-                    AND a.kind IN ('local', 'copied')) \
+                LEFT JOIN beatmaps b ON b.id = (SELECT MIN(candidate.id) {candidate}) \
                 {filter} ORDER BY p.id"
             ),
             id.into_iter().map(Value::from),
@@ -122,12 +109,9 @@ impl PlaylistRepository<'_> {
         let resolved = self.resolve_sources(&keys).await?;
         let items = rows
             .into_iter()
-            .map(|item| {
-                let map = resolved.get(&QueuePlaylistSource {
-                    installation_kind: item.source_kind.clone(),
-                    hash_kind: item.hash_kind.clone(),
-                    beatmap_hash: item.beatmap_hash.clone(),
-                });
+            .zip(&keys)
+            .map(|(item, key)| {
+                let map = resolved.get(key);
                 PlaylistItem {
                     osu_last_played_at_ms: map.and_then(|map| map.osu_last_played_at_ms),
                     last_played_at_ms: None,
@@ -246,10 +230,7 @@ impl PlaylistRepository<'_> {
 
     pub async fn rename(&self, id: i32, name: &str) -> Result<bool> {
         let result = playlist::Entity::update_many()
-            .col_expr(
-                playlist::Column::Name,
-                sea_orm::sea_query::Expr::value(name),
-            )
+            .col_expr(playlist::Column::Name, Expr::value(name))
             .filter(playlist::Column::Id.eq(id))
             .exec(&self.connection)
             .await?;
@@ -338,35 +319,18 @@ impl PlaylistRepository<'_> {
 
     /// Refresh only Unicode snapshots; unresolved entries retain their last known names.
     pub async fn refresh_unicode_names(&self) -> Result<()> {
+        let candidate = playable_candidate_sql("playlist_items");
         self.connection
-            .execute_unprepared(
+            .execute_unprepared(&format!(
                 "UPDATE playlist_items SET \
-            title_unicode = (SELECT m.title_unicode FROM beatmaps b \
-                LEFT JOIN beatmap_metadata m ON m.hash = b.metadata_hash WHERE b.id = \
-                (SELECT MIN(candidate.id) FROM beatmaps candidate \
-                    JOIN beatmap_sets s ON s.id = candidate.beatmap_set_id \
-                    JOIN osu_installations i ON i.id = s.installation_id \
-                    JOIN audio_sources a ON a.id = candidate.audio_source_id \
-                    WHERE ((playlist_items.hash_kind = 'source' AND candidate.hash = playlist_items.beatmap_hash) \
-                    OR (playlist_items.hash_kind = 'md5' AND candidate.md5_hash = playlist_items.beatmap_hash)) \
-                    AND i.kind = playlist_items.source_kind AND a.kind IN ('local', 'copied'))), \
-            artist_unicode = (SELECT m.artist_unicode FROM beatmaps b \
-                LEFT JOIN beatmap_metadata m ON m.hash = b.metadata_hash WHERE b.id = \
-                (SELECT MIN(candidate.id) FROM beatmaps candidate \
-                    JOIN beatmap_sets s ON s.id = candidate.beatmap_set_id \
-                    JOIN osu_installations i ON i.id = s.installation_id \
-                    JOIN audio_sources a ON a.id = candidate.audio_source_id \
-                    WHERE ((playlist_items.hash_kind = 'source' AND candidate.hash = playlist_items.beatmap_hash) \
-                    OR (playlist_items.hash_kind = 'md5' AND candidate.md5_hash = playlist_items.beatmap_hash)) \
-                    AND i.kind = playlist_items.source_kind AND a.kind IN ('local', 'copied'))) \
-            WHERE EXISTS (SELECT 1 FROM beatmaps candidate \
-                JOIN beatmap_sets s ON s.id = candidate.beatmap_set_id \
-                JOIN osu_installations i ON i.id = s.installation_id \
-                JOIN audio_sources a ON a.id = candidate.audio_source_id \
-                WHERE ((playlist_items.hash_kind = 'source' AND candidate.hash = playlist_items.beatmap_hash) \
-                    OR (playlist_items.hash_kind = 'md5' AND candidate.md5_hash = playlist_items.beatmap_hash)) \
-                AND i.kind = playlist_items.source_kind AND a.kind IN ('local', 'copied'))",
-            )
+                 title_unicode = (SELECT m.title_unicode FROM beatmaps b \
+                     LEFT JOIN beatmap_metadata m ON m.hash = b.metadata_hash \
+                     WHERE b.id = (SELECT MIN(candidate.id) {candidate})), \
+                 artist_unicode = (SELECT m.artist_unicode FROM beatmaps b \
+                     LEFT JOIN beatmap_metadata m ON m.hash = b.metadata_hash \
+                     WHERE b.id = (SELECT MIN(candidate.id) {candidate})) \
+                 WHERE EXISTS (SELECT 1 {candidate})"
+            ))
             .await?;
         Ok(())
     }
@@ -486,20 +450,7 @@ impl PlaylistRepository<'_> {
     async fn library_rows(&self, column: &str, values: Vec<Value>) -> Result<Vec<PlaylistBeatmap>> {
         let mut rows = Vec::new();
         for chunk in values.chunks(500) {
-            let placeholders = (1..=chunk.len())
-                .map(|index| {
-                    #[cfg(feature = "postgres")]
-                    {
-                        format!("${index}")
-                    }
-                    #[cfg(feature = "sqlite")]
-                    {
-                        let _ = index;
-                        "?".to_owned()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(",");
+            let placeholders = super::placeholders(chunk.len());
             let statement = sea_orm::Statement::from_sql_and_values(
                 self.connection.get_database_backend(),
                 format!(
@@ -536,4 +487,16 @@ impl PlaylistRepository<'_> {
         }
         Ok(rows)
     }
+}
+
+fn playable_candidate_sql(item_alias: &str) -> String {
+    format!(
+        "FROM beatmaps candidate \
+         JOIN beatmap_sets s ON s.id = candidate.beatmap_set_id \
+         JOIN osu_installations i ON i.id = s.installation_id \
+         JOIN audio_sources a ON a.id = candidate.audio_source_id \
+         WHERE (({item_alias}.hash_kind = 'source' AND candidate.hash = {item_alias}.beatmap_hash) \
+         OR ({item_alias}.hash_kind = 'md5' AND candidate.md5_hash = {item_alias}.beatmap_hash)) \
+         AND i.kind = {item_alias}.source_kind AND a.kind IN ('local', 'copied')"
+    )
 }

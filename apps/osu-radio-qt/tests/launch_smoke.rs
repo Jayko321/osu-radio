@@ -153,21 +153,6 @@ fn external_server_connects_without_a_local_binary_and_survives_qt_shutdown() {
     assert_child_reaped(directory.path());
 }
 
-#[test]
-fn gallery_is_offline_and_its_adapter_notifies_only_on_changes() {
-    let directory = tempfile::tempdir().expect("empty working directory");
-    let output = run(
-        &["--component-gallery"],
-        "offscreen",
-        directory.path(),
-        Path::new("/no/server/allowed"),
-        "gallery",
-    );
-    assert_probe(&output);
-    assert!(!output.contains("System media Qt attach:"), "{output}");
-    assert!(!directory.path().join("starts").exists());
-}
-
 #[cfg(target_os = "windows")]
 #[test]
 #[ignore = "requires a Windows desktop and the native windows Qt plugin"]
@@ -248,36 +233,10 @@ fn native_system_media_detaches_before_hwnd_destruction_on_all_exit_paths() {
 }
 
 #[test]
-fn gallery_queue_uses_the_shared_virtualized_panel_without_a_server() {
-    let directory = tempfile::tempdir().expect("isolated gallery queue");
-    assert_probe(&run(
-        &["--component-gallery"],
-        "offscreen",
-        directory.path(),
-        Path::new("/no/server/allowed"),
-        "gallery-queue",
-    ));
-    assert!(!directory.path().join("starts").exists());
-}
-
-#[test]
-fn gallery_insertion_menus_share_typed_actions_without_a_server() {
-    let directory = tempfile::tempdir().expect("isolated gallery insertions");
-    assert_probe(&run(
-        &["--component-gallery"],
-        "offscreen",
-        directory.path(),
-        Path::new("/no/server/allowed"),
-        "gallery-insert",
-    ));
-    assert!(!directory.path().join("starts").exists());
-}
-
-#[test]
 fn offline_controls_handle_keyboard_disabled_states_and_presentation_bindings() {
     let directory = tempfile::tempdir().expect("isolated controls probe");
     let output = run(
-        &["--component-gallery"],
+        &[],
         "offscreen",
         directory.path(),
         Path::new("/no/server/allowed"),
@@ -295,7 +254,7 @@ fn offline_controls_handle_keyboard_disabled_states_and_presentation_bindings() 
 fn offline_menus_and_modals_preserve_value_roles_focus_and_dismissal_rules() {
     let directory = tempfile::tempdir().expect("isolated popup probe");
     let output = run(
-        &["--component-gallery"],
+        &[],
         "offscreen",
         directory.path(),
         Path::new("/no/server/allowed"),
@@ -313,7 +272,7 @@ fn offline_menus_and_modals_preserve_value_roles_focus_and_dismissal_rules() {
 fn offline_mods_popup_renders_state_and_emits_mouse_and_keyboard_intents() {
     let directory = tempfile::tempdir().expect("isolated mods popup probe");
     let output = run(
-        &["--component-gallery"],
+        &[],
         "offscreen",
         directory.path(),
         Path::new("/no/server/allowed"),
@@ -332,7 +291,7 @@ fn offline_mods_popup_renders_state_and_emits_mouse_and_keyboard_intents() {
 fn offline_progress_drag_is_cancelled_when_launch_or_speed_changes() {
     let directory = tempfile::tempdir().expect("isolated progress probe");
     let output = run(
-        &["--component-gallery"],
+        &[],
         "offscreen",
         directory.path(),
         Path::new("/no/server/allowed"),
@@ -340,20 +299,6 @@ fn offline_progress_drag_is_cancelled_when_launch_or_speed_changes() {
     );
     assert_probe(&output);
     assert!(!directory.path().join("starts").exists());
-}
-
-#[test]
-fn gallery_mods_popup_uses_the_shared_mock_without_a_server() {
-    let directory = tempfile::tempdir().expect("isolated gallery mods");
-    assert_probe(&run(
-        &["--component-gallery"],
-        "offscreen",
-        directory.path(),
-        Path::new("/no/server/allowed"),
-        "gallery-mods",
-    ));
-    assert!(!directory.path().join("starts").exists());
-    assert!(!directory.path().join("library.sqlite").exists());
 }
 
 #[cfg(unix)]
@@ -390,7 +335,7 @@ fn live_mods_controls_use_f1_retry_individual_mode_and_flush_at_close() {
 fn offline_window_bar_routes_controls_and_resize_edges_without_a_window_manager() {
     let directory = tempfile::tempdir().expect("isolated window-controls probe");
     let output = run(
-        &["--component-gallery"],
+        &[],
         "offscreen",
         directory.path(),
         Path::new("/no/server/allowed"),
@@ -403,14 +348,20 @@ fn offline_window_bar_routes_controls_and_resize_edges_without_a_window_manager(
     );
 }
 
+#[cfg(unix)]
 #[test]
-fn offline_composed_panels_gate_mutations_and_preserve_ids_and_delegate_lifetimes() {
+fn composed_panels_gate_mutations_and_preserve_ids_and_delegate_lifetimes() {
+    use std::os::unix::fs::PermissionsExt;
     let directory = tempfile::tempdir().expect("isolated composed-panel probe");
+    let server = directory.path().join("fixture-server");
+    std::fs::write(&server, include_str!("fixtures/server.py")).expect("write fixture");
+    std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o700))
+        .expect("executable fixture");
     let output = run(
-        &["--component-gallery"],
+        &[],
         "offscreen",
         directory.path(),
-        Path::new("/no/server/allowed"),
+        &server,
         "controls-panels",
     );
     assert_probe(&output);
@@ -418,13 +369,14 @@ fn offline_composed_panels_gate_mutations_and_preserve_ids_and_delegate_lifetime
         output.contains("Adapter probe passed: controls-panels"),
         "{output}"
     );
+    assert_child_reaped(directory.path());
 }
 
 #[test]
-fn every_embedded_image_and_font_decodes_in_the_offline_gallery() {
+fn every_embedded_image_and_font_decodes() {
     let directory = tempfile::tempdir().expect("isolated asset probe");
     let output = run(
-        &["--component-gallery"],
+        &[],
         "offscreen",
         directory.path(),
         Path::new("/no/server/allowed"),

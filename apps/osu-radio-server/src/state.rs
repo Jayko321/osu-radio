@@ -106,13 +106,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let id = state
-            .services()
-            .beatmap_sets()
-            .search_tracks("")
-            .await
-            .unwrap()[0]
-            .audio_source_id;
+        let id = crate::test_support::audio_ids(&state).await[0];
         state.services().queue().append(vec![id, id]).await.unwrap();
         state
             .services()

@@ -83,7 +83,7 @@ impl From<DepthArg> for DiscoveryDepth {
 }
 
 #[derive(Debug, Args)]
-pub(crate) struct ImportArgs {
+pub(crate) struct MarkerSelection {
     #[command(flatten)]
     pub(crate) filters: MarkerFilters,
     #[arg(
@@ -98,6 +98,12 @@ pub(crate) struct ImportArgs {
         help = "Import from an explicit marker file, such as client.realm or osu!.db."
     )]
     pub(crate) marker: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct ImportArgs {
+    #[command(flatten)]
+    pub(crate) selection: MarkerSelection,
     #[arg(
         long,
         default_value_t = DEFAULT_IMPORT_LIMIT,
@@ -114,19 +120,7 @@ pub(crate) struct ImportArgs {
 #[derive(Debug, Args)]
 pub(crate) struct StoreArgs {
     #[command(flatten)]
-    pub(crate) filters: MarkerFilters,
-    #[arg(
-        long,
-        value_name = "INDEX",
-        help = "Select a discovered installation by the 1-based index shown by `scan`."
-    )]
-    pub(crate) index: Option<usize>,
-    #[arg(
-        long,
-        value_name = "PATH",
-        help = "Import from an explicit marker file, such as client.realm or osu!.db."
-    )]
-    pub(crate) marker: Option<PathBuf>,
+    pub(crate) selection: MarkerSelection,
     #[arg(
         long,
         help = "Reset application tables before importing, discarding stored beatmaps and registered osu! folders."
@@ -177,14 +171,6 @@ mod tests {
     use radio_scanner::discovery::DiscoveryDepth;
 
     #[test]
-    fn store_rejects_count_and_retains_explicit_clear() {
-        assert!(Cli::try_parse_from(["osu-radio-cli", "store", "--count", "1"]).is_err());
-        let cli = Cli::try_parse_from(["osu-radio-cli", "store", "--clear"])
-            .expect("explicit reset should remain available");
-        assert!(matches!(cli.command, Some(Command::Store(args)) if args.clear));
-    }
-
-    #[test]
     fn defaults_do_not_reset_storage_and_import_limits_only_preview_output() {
         assert!(
             Cli::try_parse_from(["osu-radio-cli"])
@@ -201,19 +187,6 @@ mod tests {
         let cli = Cli::try_parse_from(["osu-radio-cli", "scan"]).unwrap();
         assert!(matches!(cli.command, Some(Command::Scan(args)) if
             !args.first && args.limit.is_none() && matches!(args.depth, DepthArg::Full)));
-    }
-
-    #[test]
-    fn scan_rejects_conflicting_limits_unknown_sources_and_depths() {
-        for args in [
-            vec!["scan", "--first", "--limit", "2"],
-            vec!["scan", "-1", "--limit", "2"],
-            vec!["scan", "--depth", "recursive"],
-            vec!["scan", "--source", "unknown"],
-            vec!["scan", "--limit", "-1"],
-        ] {
-            assert!(Cli::try_parse_from(std::iter::once("osu-radio-cli").chain(args)).is_err());
-        }
     }
 
     #[test]

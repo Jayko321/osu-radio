@@ -1,5 +1,5 @@
-//! Typed domain adapters. Each object owns its Qt presentation and command sink.
-//! Typed Qt projection; workflows remain in osu-radio-client.
+//! Typed domain adapters. Each object owns its Qt presentation and command sink;
+//! shared workflows remain in `osu-radio-client`.
 use crate::app_bridge::{VariantList, track_sort_from_index};
 use crate::runtime::{RuntimeContext, ffi as native};
 use cxx_qt::{CxxQtType, Threading};
@@ -677,19 +677,102 @@ pub mod ffi {
     }
     impl cxx_qt::Threading for PlaylistsViewModel {}
 }
-macro_rules! property_setter {
-    ($setter:ident, $field:ident, $notify:ident, $ty:ty) => {
-        // Notify on exact property changes, including directly projected engine floats.
-        #[allow(clippy::float_cmp)]
-        pub(crate) fn $setter(mut self: Pin<&mut Self>, value: $ty) {
-            if self.rust().$field != value {
-                self.as_mut().rust_mut().$field = value;
-                self.$notify();
+macro_rules! property_setters {
+    ($($setter:ident => $field:ident, $notify:ident: $ty:ty;)*) => {
+        $(
+            // Notify on exact property changes, including directly projected engine floats.
+            #[allow(clippy::float_cmp)]
+            pub(crate) fn $setter(mut self: Pin<&mut Self>, value: $ty) {
+                if self.rust().$field != value {
+                    self.as_mut().rust_mut().$field = value;
+                    self.$notify();
+                }
             }
-        }
+        )*
     };
 }
-#[allow(clippy::struct_excessive_bools)]
+macro_rules! impl_command {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl $ty {
+                pub(crate) fn command(&self, command: AppCommand) {
+                    if let Some(controller) = &self.controller {
+                        controller.send(command);
+                    }
+                }
+            }
+        )*
+    };
+}
+macro_rules! impl_tracks_pointer {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl $ty {
+                pub fn tracks_pointer(&self) -> *mut ffi::TrackListModel {
+                    std::ptr::from_ref(&*self.model).cast_mut()
+                }
+            }
+        )*
+    };
+}
+impl_command!(
+    ffi::LibraryViewModel,
+    ffi::PlaylistsViewModel,
+    ffi::SettingsViewModel,
+    ffi::PlayerViewModel,
+    ffi::QueueViewModel,
+);
+impl_tracks_pointer!(
+    ffi::LibraryViewModel,
+    ffi::PlaylistsViewModel,
+    ffi::QueueViewModel,
+);
+
+struct VariantMap(QMap<QMapPair_QString_QVariant>);
+
+impl VariantMap {
+    fn new() -> Self {
+        Self(QMap::default())
+    }
+    fn with<T>(mut self, key: &str, value: &T) -> Self
+    where
+        QVariant: for<'a> From<&'a T>,
+    {
+        self.0.insert(QString::from(key), QVariant::from(value));
+        self
+    }
+    fn with_str(self, key: &str, value: &str) -> Self {
+        self.with(key, &QString::from(value))
+    }
+    fn into_variant(self) -> QVariant {
+        QVariant::from(&self.0)
+    }
+}
+
+pub(crate) const fn repeat_mode_str(mode: RepeatMode) -> &'static str {
+    match mode {
+        RepeatMode::Off => "off",
+        RepeatMode::All => "all",
+        RepeatMode::One => "one",
+    }
+}
+
+pub(crate) const fn audio_mods_mode_str(mode: AudioModsMode) -> &'static str {
+    match mode {
+        AudioModsMode::None => "none",
+        AudioModsMode::Dt => "dt",
+        AudioModsMode::Ht => "ht",
+    }
+}
+
+fn valid_volume_percent(percent: i32) -> Option<u8> {
+    u8::try_from(percent).ok().filter(|&percent| percent <= 100)
+}
+
+fn qstr_variant(value: impl Into<QString>) -> QVariant {
+    QVariant::from(&value.into())
+}
+
 pub struct LibraryViewModelRust {
     pub(crate) selected_audio_id: i32,
     pub(crate) track_sort_index: i32,
@@ -737,38 +820,12 @@ impl ffi::LibraryViewModel {
         self.set_library_message(QString::from(status.message));
     }
 
-    property_setter!(
-        set_selected_audio_id,
-        selected_audio_id,
-        selected_audio_id_changed,
-        i32
-    );
-    pub(crate) fn command(&self, command: AppCommand) {
-        if let Some(controller) = &self.controller {
-            controller.send(command);
-        }
+    property_setters! {
+        set_selected_audio_id => selected_audio_id, selected_audio_id_changed: i32;
+        project_track_sort => track_sort_index, track_sort_index_changed: i32;
+        set_library_message => library_message, library_message_changed: QString;
+        set_library_loading => library_loading, library_loading_changed: bool;
     }
-    pub fn tracks_pointer(&self) -> *mut ffi::TrackListModel {
-        std::ptr::from_ref(&*self.model).cast_mut()
-    }
-    property_setter!(
-        project_track_sort,
-        track_sort_index,
-        track_sort_index_changed,
-        i32
-    );
-    property_setter!(
-        set_library_message,
-        library_message,
-        library_message_changed,
-        QString
-    );
-    property_setter!(
-        set_library_loading,
-        library_loading,
-        library_loading_changed,
-        bool
-    );
     pub fn search_library(self: Pin<&mut Self>, query: &QString) {
         self.command(AppCommand::SearchLibrary(query.to_string()));
     }
@@ -890,12 +947,6 @@ impl ffi::PlaylistsViewModel {
             .change_track(Some(row.item_id), &row.track);
     }
 
-    property_setter!(
-        project_track_sort,
-        track_sort_index,
-        track_sort_index_changed,
-        i32
-    );
     pub fn set_track_sort(self: Pin<&mut Self>, index: i32) {
         if let Some(sort) = track_sort_from_index(index) {
             self.command(AppCommand::SetTrackSort(sort));
@@ -922,30 +973,23 @@ impl ffi::PlaylistsViewModel {
             artwork_urls.insert(key, url);
         }
         let playlist_row = |playlist: &osu_radio_client::models::PlaylistSummary| {
-            let mut map = QMap::<QMapPair_QString_QVariant>::default();
-            map.insert(QString::from("id"), QVariant::from(&playlist.id));
-            map.insert(
-                QString::from("name"),
-                QVariant::from(&QString::from(&playlist.name)),
-            );
-            map.insert(
-                QString::from("itemCount"),
-                QVariant::from(&i64::try_from(playlist.item_count).unwrap_or(i64::MAX)),
-            );
-            map.insert(
-                QString::from("artworkUrl"),
-                QVariant::from(
-                    &artwork_urls
-                        .get(&(
-                            playlist.id,
-                            playlist.custom_cover_revision,
-                            playlist.cover_beatmap_id,
-                        ))
-                        .cloned()
-                        .unwrap_or_default(),
-                ),
-            );
-            QVariant::from(&map)
+            let artwork = artwork_urls
+                .get(&(
+                    playlist.id,
+                    playlist.custom_cover_revision,
+                    playlist.cover_beatmap_id,
+                ))
+                .cloned()
+                .unwrap_or_default();
+            VariantMap::new()
+                .with("id", &playlist.id)
+                .with_str("name", &playlist.name)
+                .with(
+                    "itemCount",
+                    &i64::try_from(playlist.item_count).unwrap_or(i64::MAX),
+                )
+                .with("artworkUrl", &artwork)
+                .into_variant()
         };
         let playlists = state.playlists.iter().map(playlist_row).collect();
         let filtered = state
@@ -958,14 +1002,11 @@ impl ffi::PlaylistsViewModel {
             .candidates
             .iter()
             .map(|candidate| {
-                let mut map = QMap::<QMapPair_QString_QVariant>::default();
-                map.insert(QString::from("id"), QVariant::from(&candidate.beatmap_id));
-                map.insert(
-                    QString::from("name"),
-                    QVariant::from(&QString::from(&candidate.name)),
-                );
-                map.insert(QString::from("checked"), QVariant::from(&candidate.checked));
-                QVariant::from(&map)
+                VariantMap::new()
+                    .with("id", &candidate.beatmap_id)
+                    .with_str("name", &candidate.name)
+                    .with("checked", &candidate.checked)
+                    .into_variant()
             })
             .collect();
         self.as_mut().set_playlists(playlists);
@@ -1011,15 +1052,11 @@ impl ffi::PlaylistsViewModel {
                 || native::draft_artwork_url(self.cache_epoch, self.draft_serial).is_empty()
             {
                 self.as_mut().rust_mut().draft_serial = self.draft_serial.wrapping_add(1);
-                let affected: Vec<i32> = native::install_draft_artwork(
+                let _ = native::install_draft_artwork(
                     self.cache_epoch,
                     self.draft_serial,
                     &QByteArray::from(bytes.as_slice()),
-                )
-                .iter()
-                .copied()
-                .collect();
-                let _ = affected;
+                );
             }
             native::draft_artwork_url(self.cache_epoch, self.draft_serial)
         } else {
@@ -1059,129 +1096,29 @@ impl ffi::PlaylistsViewModel {
         }
         url
     }
-    pub(crate) fn command(&self, command: AppCommand) {
-        if let Some(controller) = &self.controller {
-            controller.send(command);
-        }
+    property_setters! {
+        project_track_sort => track_sort_index, track_sort_index_changed: i32;
+        set_playlist_cover_preparing => playlist_cover_preparing, playlist_cover_preparing_changed: bool;
+        set_playlist_editor_epoch => playlist_editor_epoch, playlist_editor_epoch_changed: u64;
+        set_playlist_visible => playlist_visible, playlist_visible_changed: bool;
+        set_playlist_query => playlist_query, playlist_query_changed: QString;
+        set_playlist_editor_open => playlist_editor_open, playlist_editor_open_changed: bool;
+        set_playlist_editor_name => playlist_editor_name, playlist_editor_name_changed: QString;
+        set_playlist_editor_id => playlist_editor_id, playlist_editor_id_changed: i32;
+        set_playlist_editor_artwork_url => playlist_editor_artwork_url, playlist_editor_artwork_url_changed: QString;
+        set_filtered_playlists => filtered_playlists, filtered_playlists_changed: VariantList;
+        set_playlists => playlists, playlists_changed: VariantList;
+        set_playlist_candidates => playlist_candidates, playlist_candidates_changed: VariantList;
+        set_playlist_open => playlist_open, playlist_open_changed: bool;
+        set_playlist_adding => playlist_adding, playlist_adding_changed: bool;
+        set_playlist_busy => playlist_busy, playlist_busy_changed: bool;
+        set_playlist_loading => playlist_loading, playlist_loading_changed: bool;
+        set_playlist_message => playlist_message, playlist_message_changed: QString;
+        set_active_playlist_id => active_playlist_id, active_playlist_id_changed: i32;
+        set_active_playlist_name => active_playlist_name, active_playlist_name_changed: QString;
+        set_selected_playlist_item_id => selected_playlist_item_id, selected_playlist_item_id_changed: i32;
+        set_playlist_target_id => playlist_target_id, playlist_target_id_changed: i32;
     }
-    pub fn tracks_pointer(&self) -> *mut ffi::TrackListModel {
-        std::ptr::from_ref(&*self.model).cast_mut()
-    }
-    property_setter!(
-        set_playlist_cover_preparing,
-        playlist_cover_preparing,
-        playlist_cover_preparing_changed,
-        bool
-    );
-    property_setter!(
-        set_playlist_editor_epoch,
-        playlist_editor_epoch,
-        playlist_editor_epoch_changed,
-        u64
-    );
-    property_setter!(
-        set_playlist_visible,
-        playlist_visible,
-        playlist_visible_changed,
-        bool
-    );
-    property_setter!(
-        set_playlist_query,
-        playlist_query,
-        playlist_query_changed,
-        QString
-    );
-    property_setter!(
-        set_playlist_editor_open,
-        playlist_editor_open,
-        playlist_editor_open_changed,
-        bool
-    );
-    property_setter!(
-        set_playlist_editor_name,
-        playlist_editor_name,
-        playlist_editor_name_changed,
-        QString
-    );
-    property_setter!(
-        set_playlist_editor_id,
-        playlist_editor_id,
-        playlist_editor_id_changed,
-        i32
-    );
-    property_setter!(
-        set_playlist_editor_artwork_url,
-        playlist_editor_artwork_url,
-        playlist_editor_artwork_url_changed,
-        QString
-    );
-    property_setter!(
-        set_filtered_playlists,
-        filtered_playlists,
-        filtered_playlists_changed,
-        VariantList
-    );
-    property_setter!(set_playlists, playlists, playlists_changed, VariantList);
-    property_setter!(
-        set_playlist_candidates,
-        playlist_candidates,
-        playlist_candidates_changed,
-        VariantList
-    );
-    property_setter!(
-        set_playlist_open,
-        playlist_open,
-        playlist_open_changed,
-        bool
-    );
-    property_setter!(
-        set_playlist_adding,
-        playlist_adding,
-        playlist_adding_changed,
-        bool
-    );
-    property_setter!(
-        set_playlist_busy,
-        playlist_busy,
-        playlist_busy_changed,
-        bool
-    );
-    property_setter!(
-        set_playlist_loading,
-        playlist_loading,
-        playlist_loading_changed,
-        bool
-    );
-    property_setter!(
-        set_playlist_message,
-        playlist_message,
-        playlist_message_changed,
-        QString
-    );
-    property_setter!(
-        set_active_playlist_id,
-        active_playlist_id,
-        active_playlist_id_changed,
-        i32
-    );
-    property_setter!(
-        set_active_playlist_name,
-        active_playlist_name,
-        active_playlist_name_changed,
-        QString
-    );
-    property_setter!(
-        set_selected_playlist_item_id,
-        selected_playlist_item_id,
-        selected_playlist_item_id_changed,
-        i32
-    );
-    property_setter!(
-        set_playlist_target_id,
-        playlist_target_id,
-        playlist_target_id_changed,
-        i32
-    );
     pub(crate) fn playlist_command(&self, action: PlaylistAction) {
         self.command(AppCommand::Playlist(action));
     }
@@ -1272,21 +1209,7 @@ impl ffi::PlaylistsViewModel {
             .iter()
             .find(|row| row.id == id)
         {
-            if !native::playlist_artwork_url(
-                self.cache_epoch,
-                id,
-                row.custom_cover_revision.unwrap_or(-1),
-                row.cover_beatmap_id.unwrap_or(-1),
-            )
-            .is_empty()
-            {
-                return;
-            }
-            if let Some(revision) = row.custom_cover_revision {
-                self.playlist_command(PlaylistAction::RequestCover { id, revision });
-            } else if let Some(beatmap_id) = row.cover_beatmap_id {
-                self.playlist_command(PlaylistAction::RequestArtwork { id, beatmap_id });
-            }
+            let _ = self.playlist_artwork(row, false);
         }
     }
     pub fn open_playlists(self: Pin<&mut Self>) {
@@ -1456,16 +1379,10 @@ impl ffi::SettingsViewModel {
         let rows = folders
             .into_iter()
             .map(|folder| {
-                let mut map = QMap::<QMapPair_QString_QVariant>::default();
-                map.insert(QString::from("id"), QVariant::from(&folder.id));
-                map.insert(
-                    QString::from("label"),
-                    QVariant::from(&QString::from(format!(
-                        "{} - {}",
-                        folder.kind, folder.root_path
-                    ))),
-                );
-                QVariant::from(&map)
+                VariantMap::new()
+                    .with("id", &folder.id)
+                    .with_str("label", &format!("{} - {}", folder.kind, folder.root_path))
+                    .into_variant()
             })
             .collect();
         self.set_folders(rows);
@@ -1490,39 +1407,24 @@ impl ffi::SettingsViewModel {
             .rows
             .into_iter()
             .map(|row| {
-                let mut map = QMap::<QMapPair_QString_QVariant>::default();
-                for (key, value) in [
-                    ("kind", row.kind),
-                    ("path", row.root_path),
-                    ("markerPath", row.marker_path),
-                    (
-                        "action",
-                        match row.pending {
-                            Some(FolderAction::Add) => "add",
-                            Some(FolderAction::Remove) => "remove",
-                            Some(FolderAction::Refresh) => "refresh",
-                            None => "",
-                        }
-                        .into(),
-                    ),
-                    (
-                        "count",
-                        row.count.value().map_or_else(String::new, u64::to_string),
-                    ),
-                    ("countError", row.count.error().unwrap_or_default().into()),
-                    ("error", row.error.unwrap_or_default()),
-                ] {
-                    map.insert(QString::from(key), QVariant::from(&QString::from(value)));
-                }
-                map.insert(
-                    QString::from("registered"),
-                    QVariant::from(&row.registered_id.is_some()),
-                );
-                map.insert(
-                    QString::from("countPending"),
-                    QVariant::from(&row.count.is_pending()),
-                );
-                QVariant::from(&map)
+                let action = match row.pending {
+                    Some(FolderAction::Add) => "add",
+                    Some(FolderAction::Remove) => "remove",
+                    Some(FolderAction::Refresh) => "refresh",
+                    None => "",
+                };
+                let count = row.count.value().map_or_else(String::new, u64::to_string);
+                VariantMap::new()
+                    .with_str("kind", &row.kind)
+                    .with_str("path", &row.root_path)
+                    .with_str("markerPath", &row.marker_path)
+                    .with_str("action", action)
+                    .with_str("count", &count)
+                    .with_str("countError", row.count.error().unwrap_or_default())
+                    .with_str("error", row.error.as_deref().unwrap_or_default())
+                    .with("registered", &row.registered_id.is_some())
+                    .with("countPending", &row.count.is_pending())
+                    .into_variant()
             })
             .collect();
         self.as_mut().set_folder_selection_rows(rows);
@@ -1569,213 +1471,60 @@ impl ffi::SettingsViewModel {
             _ => None,
         };
         let profile = state.selected_profile;
-        let mut this = self.as_mut();
-        this.as_mut().rust_mut().mods_target = state.target;
-        this.as_mut().rust_mut().mods_edit = edit;
-        this.as_mut()
+        self.as_mut().rust_mut().mods_target = state.target;
+        self.as_mut().rust_mut().mods_edit = edit;
+        self.as_mut()
             .set_individual_mods_enabled(state.settings.individual_mods_enabled);
-        this.as_mut().set_mods_loaded(state.loaded);
-        this.as_mut()
+        self.as_mut().set_mods_loaded(state.loaded);
+        self.as_mut()
             .set_mods_available(state.loaded && state.target.is_some());
-        this.as_mut()
-            .set_mods_mode(QString::from(match profile.mode {
-                AudioModsMode::None => "none",
-                AudioModsMode::Dt => "dt",
-                AudioModsMode::Ht => "ht",
-            }));
-        this.as_mut()
+        self.as_mut()
+            .set_mods_mode(QString::from(audio_mods_mode_str(profile.mode)));
+        self.as_mut()
             .set_mods_speed_percent(i32::from(profile.speed_percent));
-        this.as_mut().set_mods_adjust_pitch(profile.adjust_pitch);
+        self.as_mut().set_mods_adjust_pitch(profile.adjust_pitch);
         // A failed write stays queued, which the client reports as saving; Retry must stay usable.
-        this.as_mut()
+        self.as_mut()
             .set_mods_saving(state.saving && state.error.is_empty());
-        this.set_mods_message(QString::from(state.error));
+        self.set_mods_message(QString::from(state.error));
     }
-    pub(crate) fn command(&self, command: AppCommand) {
-        if let Some(controller) = &self.controller {
-            controller.send(command);
-        }
+    property_setters! {
+        set_individual_mods_enabled => individual_mods_enabled, individual_mods_enabled_changed: bool;
+        set_mods_loaded => mods_loaded, mods_loaded_changed: bool;
+        set_mods_available => mods_available, mods_available_changed: bool;
+        set_mods_mode => mods_mode, mods_mode_changed: QString;
+        set_mods_speed_percent => mods_speed_percent, mods_speed_percent_changed: i32;
+        set_mods_adjust_pitch => mods_adjust_pitch, mods_adjust_pitch_changed: bool;
+        set_mods_saving => mods_saving, mods_saving_changed: bool;
+        set_mods_message => mods_message, mods_message_changed: QString;
+        set_discord_rich_presence => discord_rich_presence, discord_rich_presence_changed: bool;
+        set_discord_preference_message => discord_preference_message, discord_preference_message_changed: QString;
+        set_close_to_tray => close_to_tray, close_to_tray_changed: bool;
+        set_tray_preference_message => tray_preference_message, tray_preference_message_changed: QString;
+        set_use_unicode_titles => use_unicode_titles, use_unicode_titles_changed: bool;
+        set_use_unicode_artists => use_unicode_artists, use_unicode_artists_changed: bool;
+        set_track_name_preferences_message => track_name_preferences_message, track_name_preferences_message_changed: QString;
+        set_folder_selection_rows => folder_selection_rows, folder_selection_rows_changed: VariantList;
+        set_folder_selection_open => folder_selection_open, folder_selection_open_changed: bool;
+        set_folder_selection_applying => folder_selection_applying, folder_selection_applying_changed: bool;
+        set_folder_selection_discovering => folder_selection_discovering, folder_selection_discovering_changed: bool;
+        set_folder_selection_picking => folder_selection_picking, folder_selection_picking_changed: bool;
+        set_folder_selection_message => folder_selection_message, folder_selection_message_changed: QString;
+        set_individual_volume_enabled => individual_volume_enabled, individual_volume_enabled_changed: bool;
+        set_global_volume_percent => global_volume_percent, global_volume_percent_changed: i32;
+        set_audio_settings_loaded => audio_settings_loaded, audio_settings_loaded_changed: bool;
+        set_volume_enabled => volume_enabled, volume_enabled_changed: bool;
+        set_volume_has_override => volume_has_override, volume_has_override_changed: bool;
+        set_audio_settings_message => audio_settings_message, audio_settings_message_changed: QString;
+        set_audio_settings_can_retry => audio_settings_can_retry, audio_settings_can_retry_changed: bool;
+        set_volume => volume, volume_changed: f32;
+        set_folders => folders, folders_changed: VariantList;
+        set_selected_folder_id => selected_folder_id, selected_folder_id_changed: i32;
+        set_folder_message => folder_message, folder_message_changed: QString;
+        set_folders_loading => folders_loading, folders_loading_changed: bool;
+        set_folder_busy => folder_busy, folder_busy_changed: bool;
+        set_folder_can_retry => folder_can_retry, folder_can_retry_changed: bool;
     }
-    property_setter!(
-        set_individual_mods_enabled,
-        individual_mods_enabled,
-        individual_mods_enabled_changed,
-        bool
-    );
-    property_setter!(set_mods_loaded, mods_loaded, mods_loaded_changed, bool);
-    property_setter!(
-        set_mods_available,
-        mods_available,
-        mods_available_changed,
-        bool
-    );
-    property_setter!(set_mods_mode, mods_mode, mods_mode_changed, QString);
-    property_setter!(
-        set_mods_speed_percent,
-        mods_speed_percent,
-        mods_speed_percent_changed,
-        i32
-    );
-    property_setter!(
-        set_mods_adjust_pitch,
-        mods_adjust_pitch,
-        mods_adjust_pitch_changed,
-        bool
-    );
-    property_setter!(set_mods_saving, mods_saving, mods_saving_changed, bool);
-    property_setter!(
-        set_mods_message,
-        mods_message,
-        mods_message_changed,
-        QString
-    );
-    property_setter!(
-        set_discord_rich_presence,
-        discord_rich_presence,
-        discord_rich_presence_changed,
-        bool
-    );
-    property_setter!(
-        set_discord_preference_message,
-        discord_preference_message,
-        discord_preference_message_changed,
-        QString
-    );
-    property_setter!(
-        set_close_to_tray,
-        close_to_tray,
-        close_to_tray_changed,
-        bool
-    );
-    property_setter!(
-        set_tray_preference_message,
-        tray_preference_message,
-        tray_preference_message_changed,
-        QString
-    );
-    property_setter!(
-        set_use_unicode_titles,
-        use_unicode_titles,
-        use_unicode_titles_changed,
-        bool
-    );
-    property_setter!(
-        set_use_unicode_artists,
-        use_unicode_artists,
-        use_unicode_artists_changed,
-        bool
-    );
-    property_setter!(
-        set_track_name_preferences_message,
-        track_name_preferences_message,
-        track_name_preferences_message_changed,
-        QString
-    );
-    property_setter!(
-        set_folder_selection_rows,
-        folder_selection_rows,
-        folder_selection_rows_changed,
-        VariantList
-    );
-    property_setter!(
-        set_folder_selection_open,
-        folder_selection_open,
-        folder_selection_open_changed,
-        bool
-    );
-    property_setter!(
-        set_folder_selection_applying,
-        folder_selection_applying,
-        folder_selection_applying_changed,
-        bool
-    );
-    property_setter!(
-        set_folder_selection_discovering,
-        folder_selection_discovering,
-        folder_selection_discovering_changed,
-        bool
-    );
-    property_setter!(
-        set_folder_selection_picking,
-        folder_selection_picking,
-        folder_selection_picking_changed,
-        bool
-    );
-    property_setter!(
-        set_folder_selection_message,
-        folder_selection_message,
-        folder_selection_message_changed,
-        QString
-    );
-    property_setter!(
-        set_individual_volume_enabled,
-        individual_volume_enabled,
-        individual_volume_enabled_changed,
-        bool
-    );
-    property_setter!(
-        set_global_volume_percent,
-        global_volume_percent,
-        global_volume_percent_changed,
-        i32
-    );
-    property_setter!(
-        set_audio_settings_loaded,
-        audio_settings_loaded,
-        audio_settings_loaded_changed,
-        bool
-    );
-    property_setter!(
-        set_volume_enabled,
-        volume_enabled,
-        volume_enabled_changed,
-        bool
-    );
-    property_setter!(
-        set_volume_has_override,
-        volume_has_override,
-        volume_has_override_changed,
-        bool
-    );
-    property_setter!(
-        set_audio_settings_message,
-        audio_settings_message,
-        audio_settings_message_changed,
-        QString
-    );
-    property_setter!(
-        set_audio_settings_can_retry,
-        audio_settings_can_retry,
-        audio_settings_can_retry_changed,
-        bool
-    );
-    property_setter!(set_volume, volume, volume_changed, f32);
-    property_setter!(set_folders, folders, folders_changed, VariantList);
-    property_setter!(
-        set_selected_folder_id,
-        selected_folder_id,
-        selected_folder_id_changed,
-        i32
-    );
-    property_setter!(
-        set_folder_message,
-        folder_message,
-        folder_message_changed,
-        QString
-    );
-    property_setter!(
-        set_folders_loading,
-        folders_loading,
-        folders_loading_changed,
-        bool
-    );
-    property_setter!(set_folder_busy, folder_busy, folder_busy_changed, bool);
-    property_setter!(
-        set_folder_can_retry,
-        folder_can_retry,
-        folder_can_retry_changed,
-        bool
-    );
     pub fn change_discord_rich_presence(mut self: Pin<&mut Self>, enabled: bool) {
         self.as_mut().load_local_preferences();
         if self.discord_rich_presence == enabled {
@@ -1813,7 +1562,7 @@ impl ffi::SettingsViewModel {
             return;
         }
         self.as_mut().rust_mut().local_preferences_loaded = true;
-        // The offline gallery has no live runtime and never touches local settings.
+        // Unit tests without a live runtime do not touch local settings.
         if RuntimeContext::current().is_none() {
             return;
         }
@@ -1885,16 +1634,12 @@ impl ffi::SettingsViewModel {
         self.command(AppCommand::SetIndividualVolumeEnabled(enabled));
     }
     pub fn change_global_volume(self: Pin<&mut Self>, percent: i32) {
-        if let Ok(percent) = u8::try_from(percent)
-            && percent <= 100
-        {
+        if let Some(percent) = valid_volume_percent(percent) {
             self.command(AppCommand::SetGlobalVolume(percent));
         }
     }
     pub fn change_track_volume(self: Pin<&mut Self>, id: i32, percent: i32) {
-        if let Ok(percent) = u8::try_from(percent)
-            && percent <= 100
-        {
+        if let Some(percent) = valid_volume_percent(percent) {
             self.command(AppCommand::SetTrackVolume {
                 audio_id: id,
                 volume_percent: Some(percent),
@@ -2048,21 +1793,6 @@ impl Default for PlayerViewModelRust {
     }
 }
 impl ffi::PlayerViewModel {
-    property_setter!(
-        set_selected_playlist_item_id,
-        selected_playlist_item_id,
-        selected_playlist_item_id_changed,
-        i32
-    );
-    property_setter!(set_can_play, can_play, can_play_changed, bool);
-    property_setter!(
-        set_playback_speed_percent,
-        playback_speed_percent,
-        playback_speed_percent_changed,
-        i32
-    );
-    property_setter!(set_muted, muted, muted_changed, bool);
-    property_setter!(set_launch_token, launch_token, launch_token_changed, u64);
     pub(crate) fn project_player(
         mut self: Pin<&mut Self>,
         state: osu_radio_client::view_models::PlayerPresentation,
@@ -2106,11 +1836,7 @@ impl ffi::PlayerViewModel {
         self.as_mut().set_can_previous(state.can_previous);
         self.as_mut().set_shuffle(state.shuffle);
         self.as_mut()
-            .set_repeat_mode(QString::from(match state.repeat {
-                RepeatMode::Off => "off",
-                RepeatMode::All => "all",
-                RepeatMode::One => "one",
-            }));
+            .set_repeat_mode(QString::from(repeat_mode_str(state.repeat)));
         self.as_mut().set_can_change_modes(state.can_change_modes);
         self.as_mut()
             .set_playback_position(state.position.as_secs_f64());
@@ -2130,118 +1856,35 @@ impl ffi::PlayerViewModel {
         self.set_playback_message(QString::from(state.message));
     }
 
-    pub(crate) fn command(&self, command: AppCommand) {
-        if let Some(controller) = &self.controller {
-            controller.send(command);
-        }
+    property_setters! {
+        set_selected_playlist_item_id => selected_playlist_item_id, selected_playlist_item_id_changed: i32;
+        set_can_play => can_play, can_play_changed: bool;
+        set_playback_speed_percent => playback_speed_percent, playback_speed_percent_changed: i32;
+        set_muted => muted, muted_changed: bool;
+        set_launch_token => launch_token, launch_token_changed: u64;
+        set_selected_available => selected_available, selected_available_changed: bool;
+        set_can_add_playlist => can_add_playlist, can_add_playlist_changed: bool;
+        set_current_audio_id => current_audio_id, current_audio_id_changed: i32;
+        set_loading_audio_id => loading_audio_id, loading_audio_id_changed: i32;
+        set_selected_is_playing => selected_is_playing, selected_is_playing_changed: bool;
+        set_can_seek => can_seek, can_seek_changed: bool;
+        set_can_next => can_next, can_next_changed: bool;
+        set_can_previous => can_previous, can_previous_changed: bool;
+        set_shuffle => shuffle, shuffle_changed: bool;
+        set_repeat_mode => repeat_mode, repeat_mode_changed: QString;
+        set_can_change_modes => can_change_modes, can_change_modes_changed: bool;
+        set_playback_position => playback_position, playback_position_changed: f64;
+        set_playback_duration => playback_duration, playback_duration_changed: f64;
+        set_playback_position_label => playback_position_label, playback_position_label_changed: QString;
+        set_playback_message => playback_message, playback_message_changed: QString;
+        set_selected_audio_id => selected_audio_id, selected_audio_id_changed: i32;
+        set_selected_title => selected_title, selected_title_changed: QString;
+        set_selected_artist => selected_artist, selected_artist_changed: QString;
+        set_selected_subtitle => selected_subtitle, selected_subtitle_changed: QString;
+        set_selected_duration_label => selected_duration_label, selected_duration_label_changed: QString;
+        set_selected_artwork_url => selected_artwork_url, selected_artwork_url_changed: QString;
+        set_has_selection => has_selection, has_selection_changed: bool;
     }
-    property_setter!(
-        set_selected_available,
-        selected_available,
-        selected_available_changed,
-        bool
-    );
-    property_setter!(
-        set_can_add_playlist,
-        can_add_playlist,
-        can_add_playlist_changed,
-        bool
-    );
-    property_setter!(
-        set_current_audio_id,
-        current_audio_id,
-        current_audio_id_changed,
-        i32
-    );
-    property_setter!(
-        set_loading_audio_id,
-        loading_audio_id,
-        loading_audio_id_changed,
-        i32
-    );
-    property_setter!(
-        set_selected_is_playing,
-        selected_is_playing,
-        selected_is_playing_changed,
-        bool
-    );
-    property_setter!(set_can_seek, can_seek, can_seek_changed, bool);
-    property_setter!(set_can_next, can_next, can_next_changed, bool);
-    property_setter!(set_can_previous, can_previous, can_previous_changed, bool);
-    property_setter!(set_shuffle, shuffle, shuffle_changed, bool);
-    property_setter!(set_repeat_mode, repeat_mode, repeat_mode_changed, QString);
-    property_setter!(
-        set_can_change_modes,
-        can_change_modes,
-        can_change_modes_changed,
-        bool
-    );
-    property_setter!(
-        set_playback_position,
-        playback_position,
-        playback_position_changed,
-        f64
-    );
-    property_setter!(
-        set_playback_duration,
-        playback_duration,
-        playback_duration_changed,
-        f64
-    );
-    property_setter!(
-        set_playback_position_label,
-        playback_position_label,
-        playback_position_label_changed,
-        QString
-    );
-    property_setter!(
-        set_playback_message,
-        playback_message,
-        playback_message_changed,
-        QString
-    );
-    property_setter!(
-        set_selected_audio_id,
-        selected_audio_id,
-        selected_audio_id_changed,
-        i32
-    );
-    property_setter!(
-        set_selected_title,
-        selected_title,
-        selected_title_changed,
-        QString
-    );
-    property_setter!(
-        set_selected_artist,
-        selected_artist,
-        selected_artist_changed,
-        QString
-    );
-    property_setter!(
-        set_selected_subtitle,
-        selected_subtitle,
-        selected_subtitle_changed,
-        QString
-    );
-    property_setter!(
-        set_selected_duration_label,
-        selected_duration_label,
-        selected_duration_label_changed,
-        QString
-    );
-    property_setter!(
-        set_selected_artwork_url,
-        selected_artwork_url,
-        selected_artwork_url_changed,
-        QString
-    );
-    property_setter!(
-        set_has_selection,
-        has_selection,
-        has_selection_changed,
-        bool
-    );
     pub fn toggle_playback(self: Pin<&mut Self>) {
         self.command(AppCommand::TogglePlayback);
     }
@@ -2338,9 +1981,6 @@ pub(crate) fn queue_move(id: &QString, before: &QVariant) -> Option<QueueAction>
     })
 }
 impl ffi::QueueViewModel {
-    pub fn tracks_pointer(&self) -> *mut ffi::TrackListModel {
-        std::ptr::from_ref(&*self.model).cast_mut()
-    }
     pub(crate) fn replace_queue(mut self: Pin<&mut Self>, state: QueueView) {
         let unchanged = std::sync::Arc::ptr_eq(&self.queue_state.entries, &state.entries)
             && self.queue_state.current_entry_id == state.current_entry_id
@@ -2384,11 +2024,6 @@ impl ffi::QueueViewModel {
         self.as_mut().set_queue_busy(busy);
         self.set_queue_message(message);
     }
-    pub(crate) fn command(&self, command: AppCommand) {
-        if let Some(controller) = &self.controller {
-            controller.send(command);
-        }
-    }
     pub fn play_entry(self: Pin<&mut Self>, id: &QString) {
         if let Some(id) = parse_entry_id(id) {
             self.command(AppCommand::Queue(QueueAction::Play(id)));
@@ -2420,26 +2055,18 @@ impl ffi::QueueViewModel {
                 self.model
                     .rows
                     .iter()
-                    .find(|row| row.queue.as_ref().is_some_and(|q| q.id == id))
+                    .find(|row| row.queue_id() == Some(id))
                     .map(|row| (id, row.artwork.is_empty()))
             })
             .collect();
         self.command(AppCommand::SetVisibleQueueMedia(visible));
     }
-    property_setter!(set_start_index, start_index, start_index_changed, i32);
-    property_setter!(set_queue_busy, queue_busy, queue_busy_changed, bool);
-    property_setter!(
-        set_queue_loading,
-        queue_loading,
-        queue_loading_changed,
-        bool
-    );
-    property_setter!(
-        set_queue_message,
-        queue_message,
-        queue_message_changed,
-        QString
-    );
+    property_setters! {
+        set_start_index => start_index, start_index_changed: i32;
+        set_queue_busy => queue_busy, queue_busy_changed: bool;
+        set_queue_loading => queue_loading, queue_loading_changed: bool;
+        set_queue_message => queue_message, queue_message_changed: QString;
+    }
     pub fn set_queue_visible(mut self: Pin<&mut Self>, visible: bool) {
         if visible {
             self.as_mut().set_queue_loading(true);
@@ -2460,6 +2087,14 @@ pub(crate) struct Row {
     pub(crate) playlist_item_id: Option<i32>,
     pub(crate) track: Track,
     pub(crate) artwork: QString,
+}
+impl Row {
+    const fn queue_id(&self) -> Option<QueueEntryId> {
+        match &self.queue {
+            Some(queue) => Some(queue.id),
+            None => None,
+        }
+    }
 }
 pub(crate) const ROLES: [(i32, &str); 13] = [
     (256, "audioId"),
@@ -2484,32 +2119,45 @@ pub struct TrackListModelRust {
     pub(crate) track_count: i32,
 }
 impl ffi::TrackListModel {
+    fn row_len(&self) -> i32 {
+        i32::try_from(self.rows.len()).unwrap_or(i32::MAX)
+    }
+    pub(crate) fn track_by_audio_id(&self, id: i32) -> Option<&Track> {
+        self.audio_rows
+            .get(&id)
+            .and_then(|index| self.rows.get(*index))
+            .map(|row| &row.track)
+    }
+    fn notify_all_rows(self: Pin<&mut Self>, roles: impl IntoIterator<Item = i32>) {
+        if !self.rows.is_empty() {
+            let first = self.index(0, 0, &QModelIndex::default());
+            let last = self.index(
+                self.track_count.saturating_sub(1),
+                0,
+                &QModelIndex::default(),
+            );
+            self.data_changed(&first, &last, &roles.into_iter().collect());
+        }
+    }
     #[allow(clippy::too_many_lines)] // Keep moves and role changes in one Qt notification sequence.
     pub(crate) fn replace_queue_rows(mut self: Pin<&mut Self>, view: &QueueView, epoch: u64) {
         let ids: std::collections::HashSet<_> = view.entries.iter().map(|row| row.id).collect();
         self.as_mut().retain_queue_rows(&ids);
-        let existing: std::collections::HashSet<_> = self
-            .rows
-            .iter()
-            .filter_map(|row| row.queue.as_ref().map(|q| q.id))
-            .collect();
+        let existing: std::collections::HashSet<_> =
+            self.rows.iter().filter_map(Row::queue_id).collect();
         for (i, entry) in view.entries.iter().enumerate() {
             let Ok(index) = i32::try_from(i) else {
                 return;
             };
-            let found = self
-                .rows
-                .get(i)
-                .filter(|row| row.queue.as_ref().is_some_and(|q| q.id == entry.id))
-                .map(|_| i)
-                .or_else(|| {
-                    if !existing.contains(&entry.id) {
-                        return None;
-                    }
-                    self.rows
-                        .iter()
-                        .position(|row| row.queue.as_ref().is_some_and(|q| q.id == entry.id))
-                });
+            let found = if !existing.contains(&entry.id) {
+                None
+            } else if self.rows.get(i).and_then(Row::queue_id) == Some(entry.id) {
+                Some(i)
+            } else {
+                self.rows
+                    .iter()
+                    .position(|row| row.queue_id() == Some(entry.id))
+            };
             if let Some(from) = found.filter(|from| *from != i) {
                 let Ok(source) = i32::try_from(from) else {
                     return;
@@ -2580,12 +2228,11 @@ impl ffi::TrackListModel {
                 if let Some(existing) = self.as_mut().rust_mut().rows.get_mut(i) {
                     *existing = row;
                 }
-                self.as_mut()
-                    .notify_row(i, &ROLES.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+                self.as_mut().notify_row(i, ROLES.iter().map(|(id, _)| *id));
             }
         }
         self.as_mut().index_rows();
-        let count = i32::try_from(self.rows.len()).unwrap_or(i32::MAX);
+        let count = self.row_len();
         if self.track_count != count {
             self.as_mut().rust_mut().track_count = count;
             self.track_count_changed();
@@ -2599,8 +2246,8 @@ impl ffi::TrackListModel {
             if !self
                 .rows
                 .get(i)
-                .and_then(|row| row.queue.as_ref())
-                .is_some_and(|q| ids.contains(&q.id))
+                .and_then(Row::queue_id)
+                .is_some_and(|id| ids.contains(&id))
             {
                 unsafe {
                     self.as_mut()
@@ -2648,7 +2295,7 @@ impl ffi::TrackListModel {
             })
             .collect();
         self.as_mut().index_rows();
-        let count = i32::try_from(self.rows.len()).unwrap_or(i32::MAX);
+        let count = self.row_len();
         self.as_mut().rust_mut().track_count = count;
         unsafe {
             self.as_mut().end_reset_model();
@@ -2685,20 +2332,14 @@ impl ffi::TrackListModel {
             .collect();
         self.as_mut().index_rows();
         if reset {
-            let count = i32::try_from(self.rows.len()).unwrap_or(i32::MAX);
+            let count = self.row_len();
             self.as_mut().rust_mut().track_count = count;
             unsafe {
                 self.as_mut().end_reset_model();
             }
             self.track_count_changed();
-        } else if !self.rows.is_empty() {
-            let first = self.index(0, 0, &QModelIndex::default());
-            let last = self.index(
-                self.track_count.saturating_sub(1),
-                0,
-                &QModelIndex::default(),
-            );
-            self.data_changed(&first, &last, &ROLES.iter().map(|(id, _)| *id).collect());
+        } else {
+            self.notify_all_rows(ROLES.iter().map(|(id, _)| *id));
         }
     }
     pub(crate) fn change_track(mut self: Pin<&mut Self>, item_id: Option<i32>, track: &Track) {
@@ -2716,22 +2357,14 @@ impl ffi::TrackListModel {
             if let Some(row) = self.as_mut().rust_mut().rows.get_mut(i) {
                 row.track.clone_from(track);
             }
-            self.as_mut().notify_row(i, &[257, 258, 259, 260]);
+            self.as_mut().notify_row(i, [257, 258, 259, 260]);
         }
     }
     pub(crate) fn clear_artwork(mut self: Pin<&mut Self>) {
         for row in &mut self.as_mut().rust_mut().rows {
             row.artwork = QString::default();
         }
-        if !self.rows.is_empty() {
-            let first = self.index(0, 0, &QModelIndex::default());
-            let last = self.index(
-                self.track_count.saturating_sub(1),
-                0,
-                &QModelIndex::default(),
-            );
-            self.data_changed(&first, &last, &std::iter::once(261).collect());
-        }
+        self.notify_all_rows([261]);
     }
     pub(crate) fn update_artwork(mut self: Pin<&mut Self>, epoch: u64, affected: &[i32]) {
         for cover in affected {
@@ -2743,7 +2376,7 @@ impl ffi::TrackListModel {
                 if let Some(row) = self.as_mut().rust_mut().rows.get_mut(index) {
                     row.artwork = url.clone();
                 }
-                self.as_mut().notify_row(index, &[261]);
+                self.as_mut().notify_row(index, [261]);
             }
         }
     }
@@ -2753,8 +2386,8 @@ impl ffi::TrackListModel {
             usize::try_from(row)
                 .ok()
                 .and_then(|i| self.rows.get(i))
-                .and_then(|row| row.queue.as_ref())
-                .map(|q| q.id.to_string())
+                .and_then(Row::queue_id)
+                .map(|id| id.to_string())
                 .unwrap_or_default(),
         )
     }
@@ -2770,43 +2403,32 @@ impl ffi::TrackListModel {
         }
         match role {
             256 => QVariant::from(&row.track.audio_source_id),
-            257 => QVariant::from(&QString::from(&row.track.title)),
-            258 => QVariant::from(&QString::from(&row.track.artist)),
-            259 => QVariant::from(&QString::from(&row.track.subtitle)),
-            260 => QVariant::from(&QString::from(row.track.duration_label())),
+            257 => qstr_variant(&row.track.title),
+            258 => qstr_variant(&row.track.artist),
+            259 => qstr_variant(&row.track.subtitle),
+            260 => qstr_variant(row.track.duration_label()),
             261 => QVariant::from(&row.artwork),
             262 => QVariant::from(&row.playlist_item_id.unwrap_or(-1)),
             263 => QVariant::from(&(row.track.audio_source_id >= 0)),
-            264 => QVariant::from(&QString::from(
-                row.queue
-                    .as_ref()
-                    .map(|q| q.id.to_string())
-                    .unwrap_or_default(),
-            )),
+            264 => qstr_variant(row.queue_id().map(|id| id.to_string()).unwrap_or_default()),
             265 => QVariant::from(&row.queue.as_ref().is_some_and(|q| q.current)),
             266 => QVariant::from(&row.queue.as_ref().is_some_and(|q| q.past)),
-            267 => QVariant::from(&QString::from(
-                match row.queue.as_ref().map(|q| q.availability) {
-                    Some(QueueAvailability::Checking) => "checking",
-                    Some(QueueAvailability::Unavailable) => "unavailable",
-                    _ => "available",
-                },
-            )),
-            268 => QVariant::from(&QString::from(match row.queue.as_ref() {
+            267 => qstr_variant(match row.queue.as_ref().map(|q| q.availability) {
+                Some(QueueAvailability::Checking) => "checking",
+                Some(QueueAvailability::Unavailable) => "unavailable",
+                _ => "available",
+            }),
+            268 => qstr_variant(match row.queue.as_ref() {
                 Some(q) if q.current => "current",
                 Some(q) if q.past => "history",
                 Some(_) => "upcoming",
                 None => "",
-            })),
+            }),
             _ => QVariant::default(),
         }
     }
     pub fn row_count(&self, parent: &QModelIndex) -> i32 {
-        if parent.is_valid() {
-            0
-        } else {
-            i32::try_from(self.rows.len()).unwrap_or(i32::MAX)
-        }
+        if parent.is_valid() { 0 } else { self.row_len() }
     }
     pub fn role_names(&self) -> QHash<QHashPair_i32_QByteArray> {
         ROLES
@@ -2814,12 +2436,16 @@ impl ffi::TrackListModel {
             .map(|(id, name)| (*id, QByteArray::from(*name)))
             .collect()
     }
-    pub(crate) fn notify_row(mut self: Pin<&mut Self>, row: usize, roles: &[i32]) {
+    pub(crate) fn notify_row(
+        mut self: Pin<&mut Self>,
+        row: usize,
+        roles: impl IntoIterator<Item = i32>,
+    ) {
         let Ok(row) = i32::try_from(row) else {
             return;
         };
         let index = self.index(row, 0, &QModelIndex::default());
-        let roles = roles.iter().copied().collect();
+        let roles = roles.into_iter().collect();
         self.as_mut().data_changed(&index, &index, &roles);
     }
     pub(crate) fn index_rows(mut self: Pin<&mut Self>) {

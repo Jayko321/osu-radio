@@ -1,7 +1,6 @@
 //! Opt-in measurements of captured HTTP payloads, without GUI rendering or media I/O.
 #![allow(clippy::indexing_slicing)]
 use super::*;
-use crate::{BeatmapSet, models::BeatmapDetails};
 use std::time::Instant;
 
 #[cfg(unix)]
@@ -51,17 +50,13 @@ async fn benchmark_payloads_and_http_paths_run_on_isolated_synthetic_inputs() {
                 .iter()
                 .position(|expected| *expected == query)
                 .unwrap();
-            let prefix = match url.path() {
-                "/api/beatmap-sets" => "baseline",
-                "/api/tracks" => "stage3",
-                path => panic!("unexpected benchmark path: {path}"),
-            };
-            let suffix = if prefix == "baseline" {
-                "beatmap-sets"
-            } else {
-                "tracks"
-            };
-            let bytes = std::fs::read(format!("{prefix}-{profile}-{suffix}-{index}.json")).unwrap();
+            assert_eq!(
+                url.path(),
+                "/api/tracks",
+                "unexpected benchmark path: {}",
+                url.path()
+            );
+            let bytes = std::fs::read(format!("stage3-{profile}-tracks-{index}.json")).unwrap();
             let mut log = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -76,58 +71,73 @@ async fn benchmark_payloads_and_http_paths_run_on_isolated_synthetic_inputs() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     let rich = serde_json::json!([
-        {"id": 1, "audio_sources": [{"id":10,"kind":"local","location":"/inert/a"},{"id":20,"kind":"local","location":"/inert/b"}], "beatmaps": [
-            {"id":3,"audio_source_id":10,"title":"Later","artist":"Later","difficulty_name":"Easy","has_cover":true},
-            {"id":1,"audio_source_id":10,"title":"Rock","title_unicode":"曲","artist_unicode":"作曲者","difficulty_name":"Hard","has_cover":false}
-        ]},
-        {"id": 2, "audio_sources": [{"id":10,"kind":"local","location":"/inert/a"},{"id":30,"kind":"local","location":"/inert/c"}], "beatmaps": [
-            {"id":4,"audio_source_id":10,"difficulty_name":"Hard","has_cover":false},
-            {"id":5,"audio_source_id":30,"has_cover":false}
-        ]}
+        {
+            "audio_source_id": 10,
+            "mods": null,
+            "title": "Rock",
+            "title_unicode": "曲",
+            "artist": null,
+            "artist_unicode": "作曲者",
+            "cover_beatmap_id": 3,
+            "difficulties": [
+                {"beatmap_id": 1, "beatmap_set_id": 1, "difficulty_name": "Hard", "set_has_multiple_audio_sources": true},
+                {"beatmap_id": 3, "beatmap_set_id": 1, "difficulty_name": "Easy", "set_has_multiple_audio_sources": true},
+                {"beatmap_id": 4, "beatmap_set_id": 2, "difficulty_name": "Hard", "set_has_multiple_audio_sources": true}
+            ]
+        },
+        {
+            "audio_source_id": 20,
+            "mods": null,
+            "title": null,
+            "title_unicode": null,
+            "artist": null,
+            "artist_unicode": null,
+            "cover_beatmap_id": null,
+            "difficulties": []
+        },
+        {
+            "audio_source_id": 30,
+            "mods": null,
+            "title": null,
+            "title_unicode": null,
+            "artist": null,
+            "artist_unicode": null,
+            "cover_beatmap_id": null,
+            "difficulties": [
+                {"beatmap_id": 5, "beatmap_set_id": 2, "difficulty_name": null, "set_has_multiple_audio_sources": true}
+            ]
+        }
     ]);
     for (index, fixture) in [
         rich.clone(),
-        serde_json::json!([rich[0]]),
-        serde_json::json!([rich[1]]),
+        serde_json::json!([rich[0], rich[1]]),
+        serde_json::json!([rich[0], rich[2]]),
         serde_json::json!([]),
         rich,
     ]
     .into_iter()
     .enumerate()
     {
-        let sets: Vec<BeatmapSet> = serde_json::from_value(fixture.clone()).unwrap();
-        let tracks = crate::view_models::library_tracks(&sets);
         if index == 0 {
-            let original = original_library_tracks(&sets);
+            let rows: Vec<crate::models::LibraryTrack> =
+                serde_json::from_value(fixture.clone()).unwrap();
+            let tracks: Vec<_> = rows.into_iter().map(Track::from).collect();
             assert_eq!(
-                original
+                tracks
                     .iter()
                     .map(|track| track.audio_source_id)
                     .collect::<Vec<_>>(),
                 [10, 20, 30]
             );
-            assert_eq!(original[0].title, "Rock");
-            assert_eq!(original[0].subtitle, "作曲者 | Hard, Easy");
-            assert_eq!(original[0].cover_beatmap_id, Some(3));
-            assert_eq!(original[1].title, "Unknown title");
-            assert_eq!(original[2].subtitle, "Unknown artist | Unknown difficulty");
+            assert_eq!(tracks[0].title, "Rock");
+            assert_eq!(tracks[0].subtitle, "作曲者 | Hard, Easy");
+            assert_eq!(tracks[0].cover_beatmap_id, Some(3));
+            assert_eq!(tracks[1].title, "Unknown title");
+            assert_eq!(tracks[2].subtitle, "Unknown artist | Unknown difficulty");
         }
-        let compact: Vec<_> = tracks.iter().map(|track| serde_json::json!({
-            "audio_source_id":track.audio_source_id, "title":track.title_original, "title_unicode":track.title_unicode,
-            "artist":track.artist_original, "artist_unicode":track.artist_unicode, "cover_beatmap_id":track.cover_beatmap_id,
-            "difficulties":track.difficulties.iter().map(|difficulty| serde_json::json!({
-                "beatmap_id":difficulty.beatmap_id,"beatmap_set_id":difficulty.beatmap_set_id,
-                "difficulty_name":difficulty.difficulty_name,"set_has_multiple_audio_sources":difficulty.set_has_multiple_audio_sources,
-            })).collect::<Vec<_>>()
-        })).collect();
-        std::fs::write(
-            root.join(format!("baseline-{profile}-beatmap-sets-{index}.json")),
-            serde_json::to_vec(&fixture).unwrap(),
-        )
-        .unwrap();
         std::fs::write(
             root.join(format!("stage3-{profile}-tracks-{index}.json")),
-            serde_json::to_vec(&compact).unwrap(),
+            serde_json::to_vec(&fixture).unwrap(),
         )
         .unwrap();
     }
@@ -142,10 +152,9 @@ async fn benchmark_payloads_and_http_paths_run_on_isolated_synthetic_inputs() {
     )
     .unwrap();
     std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o700)).unwrap();
-    for (test, compact) in [
-        ("captured_client_timings", None),
-        ("controller_http_timings", Some("0")),
-        ("controller_http_timings", Some("1")),
+    for (test, line_prefix, expected_lines) in [
+        ("captured_client_timings", "query_index=", 5),
+        ("controller_http_timings", "q=", 10),
     ] {
         let mut command = tokio::process::Command::new(&executable);
         command
@@ -162,9 +171,6 @@ async fn benchmark_payloads_and_http_paths_run_on_isolated_synthetic_inputs() {
             .env("RADIO_SEARCH_BENCH_DIR", root)
             .env("RADIO_SEARCH_BENCH_BINARY", &server)
             .env("RADIO_SEARCH_BENCH_WORKDIR", root);
-        if let Some(compact) = compact {
-            command.env("RADIO_SEARCH_BENCH_COMPACT", compact);
-        }
         if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
             command.env("LLVM_PROFILE_FILE", profile);
         }
@@ -174,7 +180,7 @@ async fn benchmark_payloads_and_http_paths_run_on_isolated_synthetic_inputs() {
             .unwrap();
         assert!(
             output.status.success(),
-            "{test} compact={compact:?}: {}\n{}",
+            "{test}: {}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
@@ -183,13 +189,9 @@ async fn benchmark_payloads_and_http_paths_run_on_isolated_synthetic_inputs() {
         assert_eq!(
             timings
                 .lines()
-                .filter(|line| line.starts_with(if compact.is_some() {
-                    "q="
-                } else {
-                    "query_index="
-                }))
+                .filter(|line| line.starts_with(line_prefix))
                 .count(),
-            10
+            expected_lines
         );
     }
     let requests: Vec<(String, String)> = std::fs::read_to_string(root.join("requests.jsonl"))
@@ -197,24 +199,22 @@ async fn benchmark_payloads_and_http_paths_run_on_isolated_synthetic_inputs() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(requests.len(), 120);
-    for path in ["/api/beatmap-sets", "/api/tracks"] {
-        for query in ["rock", "rock hard", "星", "does-not-exist-zzzz", ""] {
-            assert_eq!(
-                requests
-                    .iter()
-                    .filter(
-                        |(actual_path, actual_query)| actual_path == path && actual_query == query
-                    )
-                    .count(),
-                12
-            );
-        }
+    assert_eq!(requests.len(), 60);
+    for query in ["rock", "rock hard", "星", "does-not-exist-zzzz", ""] {
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(actual_path, actual_query)| {
+                    actual_path == "/api/tracks" && actual_query == query
+                })
+                .count(),
+            12
+        );
     }
 }
 
 #[test]
-#[ignore = "requires RADIO_SEARCH_BENCH_DIR with baseline and stage3 HTTP payloads"]
+#[ignore = "requires RADIO_SEARCH_BENCH_DIR with stage3 HTTP payloads"]
 fn captured_client_timings() {
     let directory = std::env::var("RADIO_SEARCH_BENCH_DIR").unwrap();
     let profile = if cfg!(debug_assertions) {
@@ -223,168 +223,51 @@ fn captured_client_timings() {
         "release"
     };
     for index in 0..5 {
-        let original: Vec<BeatmapSet> = serde_json::from_slice(
-            &std::fs::read(format!(
-                "{directory}/baseline-{profile}-beatmap-sets-{index}.json"
-            ))
-            .unwrap(),
-        )
-        .unwrap();
-        let original_tracks = original_library_tracks(&original);
-        for compact in [false, true] {
-            let file = if compact {
-                format!("stage3-{profile}-tracks-{index}.json")
-            } else {
-                format!("baseline-{profile}-beatmap-sets-{index}.json")
-            };
-            let bytes = std::fs::read(format!("{directory}/{file}")).unwrap();
-            let mut results = Vec::new();
-            for sample in 0..6 {
-                let start = Instant::now();
-                let (tracks, decode, conversion) = if compact {
-                    let rows: Vec<crate::models::LibraryTrack> =
-                        serde_json::from_slice(&bytes).unwrap();
-                    let decode = start.elapsed();
-                    let start = Instant::now();
-                    let tracks: Vec<_> = rows.into_iter().map(Track::from).collect();
-                    (tracks, decode, start.elapsed())
-                } else {
-                    let rows: Vec<BeatmapSet> = serde_json::from_slice(&bytes).unwrap();
-                    let decode = start.elapsed();
-                    let start = Instant::now();
-                    let tracks = original_library_tracks(&rows);
-                    (tracks, decode, start.elapsed())
-                };
-                if sample == 0 {
-                    let mut presentation = tracks.clone();
-                    for track in &mut presentation {
-                        track.difficulties.clear();
-                    }
-                    assert_eq!(
-                        presentation, original_tracks,
-                        "captured query {index}, compact={compact}"
-                    );
-                }
-                let mut controller = Controller::new(
-                    ServerOptions::default(),
-                    Arc::new(|event| {
-                        std::hint::black_box(event);
-                    }),
-                );
-                let start = Instant::now();
-                controller.replace_tracks(tracks, true);
-                let update = start.elapsed();
-                if sample != 0 {
-                    results.push((
-                        decode.as_secs_f64() * 1000.,
-                        conversion.as_secs_f64() * 1000.,
-                        update.as_secs_f64() * 1000.,
-                    ));
-                }
-            }
-            let mut decode: Vec<_> = results.iter().map(|r| r.0).collect();
-            let mut conversion: Vec<_> = results.iter().map(|r| r.1).collect();
-            let mut update: Vec<_> = results.iter().map(|r| r.2).collect();
-            decode.sort_by(f64::total_cmp);
-            conversion.sort_by(f64::total_cmp);
-            update.sort_by(f64::total_cmp);
-            eprintln!(
-                "query_index={index} compact={compact} decode_ms={:.3} conversion_ms={:.3} controller_ms={:.3}",
-                decode[2], conversion[2], update[2]
-            );
-        }
-    }
-}
-
-fn original_library_tracks(sets: &[BeatmapSet]) -> Vec<Track> {
-    let mut order = Vec::new();
-    let mut groups: HashMap<i32, Vec<(&BeatmapDetails, bool)>> = HashMap::new();
-    for set in sets {
-        for audio in &set.audio_sources {
-            if !groups.contains_key(&audio.id) {
-                order.push(audio.id);
-            }
-            groups.entry(audio.id).or_default();
-        }
-        let split = set.has_multiple_audio_sources || set.audio_sources.len() > 1;
-        for map in &set.beatmaps {
-            if let Some(id) = map.audio_source_id
-                && let Some(maps) = groups.get_mut(&id)
-            {
-                maps.push((map, split));
-            }
-        }
-    }
-    order
-        .into_iter()
-        .map(|id| {
-            let mut maps = groups.remove(&id).unwrap_or_default();
-            maps.sort_by_key(|(map, _)| map.id);
-            let representative = maps.first().map(|(map, _)| *map);
-            let title = text(
-                representative.and_then(|m| m.title.as_deref()),
-                representative.and_then(|m| m.title_unicode.as_deref()),
-                "Unknown title",
-            );
-            let artist = text(
-                representative.and_then(|m| m.artist.as_deref()),
-                representative.and_then(|m| m.artist_unicode.as_deref()),
-                "Unknown artist",
-            );
-            let mut names = Vec::new();
-            for (map, split) in &maps {
-                if *split {
-                    let name = text(map.difficulty_name.as_deref(), None, "Unknown difficulty");
-                    if !names.contains(&name) {
-                        names.push(name);
-                    }
-                }
-            }
-            let subtitle = if names.is_empty() {
-                artist.clone()
-            } else {
-                format!("{artist} | {}", names.join(", "))
-            };
-            Track {
-                audio_source_id: id,
-                last_played_at_ms: None,
-                volume_percent: None,
-                mods: None,
-                cover_beatmap_id: maps.iter().find(|(m, _)| m.has_cover).map(|(m, _)| m.id),
-                duration: None,
-                metadata: std::sync::Arc::new(crate::view_models::TrackMetadata {
-                    title_original: representative.and_then(|map| map.title.clone()),
-                    title_unicode: representative.and_then(|map| map.title_unicode.clone()),
-                    artist_original: representative.and_then(|map| map.artist.clone()),
-                    artist_unicode: representative.and_then(|map| map.artist_unicode.clone()),
-                    subtitle_suffix: subtitle
-                        .strip_prefix(&artist)
-                        .unwrap_or_default()
-                        .to_owned(),
-                    title,
-                    artist,
-                    subtitle,
-                    difficulties: Vec::new(),
+        let file = format!("stage3-{profile}-tracks-{index}.json");
+        let bytes = std::fs::read(format!("{directory}/{file}")).unwrap();
+        let mut results = Vec::new();
+        for sample in 0..6 {
+            let start = Instant::now();
+            let rows: Vec<crate::models::LibraryTrack> = serde_json::from_slice(&bytes).unwrap();
+            let decode = start.elapsed();
+            let start = Instant::now();
+            let tracks: Vec<_> = rows.into_iter().map(Track::from).collect();
+            let conversion = start.elapsed();
+            let mut controller = Controller::new(
+                ServerOptions::default(),
+                Arc::new(|event| {
+                    std::hint::black_box(event);
                 }),
+            );
+            let start = Instant::now();
+            controller.replace_tracks(tracks, true);
+            let update = start.elapsed();
+            if sample != 0 {
+                results.push((
+                    decode.as_secs_f64() * 1000.,
+                    conversion.as_secs_f64() * 1000.,
+                    update.as_secs_f64() * 1000.,
+                ));
             }
-        })
-        .collect()
-}
-
-fn text(ordinary: Option<&str>, unicode: Option<&str>, unknown: &str) -> String {
-    ordinary
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| unicode.filter(|s| !s.trim().is_empty()))
-        .unwrap_or(unknown)
-        .to_owned()
+        }
+        let mut decode: Vec<_> = results.iter().map(|r| r.0).collect();
+        let mut conversion: Vec<_> = results.iter().map(|r| r.1).collect();
+        let mut update: Vec<_> = results.iter().map(|r| r.2).collect();
+        decode.sort_by(f64::total_cmp);
+        conversion.sort_by(f64::total_cmp);
+        update.sort_by(f64::total_cmp);
+        eprintln!(
+            "query_index={index} decode_ms={:.3} conversion_ms={:.3} controller_ms={:.3}",
+            decode[2], conversion[2], update[2]
+        );
+    }
 }
 
 /// Actual HTTP -> decode -> mapping -> controller notification, with and without debounce.
 /// Set the selected database URL explicitly to a disposable backup; Linux children skip dotenv.
 #[tokio::test]
-#[ignore = "requires RADIO_SEARCH_BENCH_BINARY, RADIO_SEARCH_BENCH_WORKDIR and RADIO_SEARCH_BENCH_COMPACT"]
+#[ignore = "requires RADIO_SEARCH_BENCH_BINARY and RADIO_SEARCH_BENCH_WORKDIR"]
 async fn controller_http_timings() {
-    let compact = std::env::var("RADIO_SEARCH_BENCH_COMPACT").unwrap() == "1";
     let options = ServerOptions {
         binary: Some(
             std::env::var_os("RADIO_SEARCH_BENCH_BINARY")
@@ -417,28 +300,9 @@ async fn controller_http_timings() {
             for sample in 0..6 {
                 controller.library.query = query.into();
                 let start = Instant::now();
-                if compact {
-                    controller.load_library(delay, false);
-                    let completion = controller.tasks.join_next().await.unwrap().unwrap();
-                    controller.complete(completion);
-                } else {
-                    // Original request/mapping path, reproduced for saved baseline binaries.
-                    tokio::time::sleep(delay).await;
-                    let sets = controller
-                        .session
-                        .as_ref()
-                        .unwrap()
-                        .api()
-                        .search_beatmap_sets(query)
-                        .await
-                        .unwrap();
-                    let tracks = original_library_tracks(&sets);
-                    controller.complete(Completed::Library {
-                        request: controller.library.request,
-                        invalidate_artwork: true,
-                        result: Ok(tracks),
-                    });
-                }
+                controller.load_library(delay, false);
+                let completion = controller.tasks.join_next().await.unwrap().unwrap();
+                controller.complete(completion);
                 assert!(controller.library.status.retry.is_none());
                 if sample != 0 {
                     samples.push(start.elapsed().as_secs_f64() * 1000.);
@@ -446,7 +310,7 @@ async fn controller_http_timings() {
             }
             samples.sort_by(f64::total_cmp);
             eprintln!(
-                "q={query:?} compact={compact} debounce={debounce} controller_http_ms={:.3}",
+                "q={query:?} debounce={debounce} controller_http_ms={:.3}",
                 samples[2]
             );
         }
